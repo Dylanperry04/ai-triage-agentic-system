@@ -7,7 +7,7 @@ import { api, decisions } from "../api.js";
 import { T } from "../theme.js";
 import { checklistResponse } from "./mts-fixtures.js";
 
-vi.mock("../api.js", () => ({ api: { mtsChecklist: vi.fn(), getCase: vi.fn(), currentAssessment: vi.fn(), previewAssessment: vi.fn(), runAssessment: vi.fn(), multiagentExplainCase: vi.fn() }, decisions: { accept: vi.fn() } }));
+vi.mock("../api.js", () => ({ api: { mtsChecklist: vi.fn(), getCase: vi.fn(), currentAssessment: vi.fn(), previewAssessment: vi.fn(), runAssessment: vi.fn(), ensureAssessment: vi.fn(), multiagentExplainCase: vi.fn() }, decisions: { accept: vi.fn() } }));
 const deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
 const rows = ["a", "b"].map((uid) => ({ case_uid: uid, patient_display_label: `Patient ${uid}`, triage: { chiefcomplaint: `Complaint ${uid}` }, workflow_state: { case_status: "new_unreviewed" } }));
 const assessment = (extra = {}) => ({ final_category: "Urgent (Yellow)", predicted_acuity: 3, ml_prediction_available: true, mts_assessment: { assessment_complete: true }, ...extra });
@@ -21,8 +21,7 @@ beforeEach(() => {
   api.mtsChecklist.mockImplementation(uid => Promise.resolve(checklistResponse(uid)));
   api.getCase.mockImplementation((uid) => Promise.resolve(rows.find((row) => row.case_uid === uid)));
   api.currentAssessment.mockResolvedValue({ assessment: null });
-  api.previewAssessment.mockResolvedValue(assessment({ preview: true }));
-  api.runAssessment.mockResolvedValue(assessment({ workflow_run_id: "run-current" }));
+  api.ensureAssessment.mockImplementation(async (uid) => assessment({ case_uid: uid, workflow_run_id: uid === "a" ? "run-current" : `run-${uid}` }));
   decisions.accept.mockResolvedValue({});
 });
 afterEach(cleanup);
@@ -104,72 +103,81 @@ describe("assessment evidence and probability", () => {
 
 describe("asynchronous patient/run isolation", () => {
   it("restores the exact saved assessment on initial landing without logging a new run", async () => {
-    api.previewAssessment.mockResolvedValueOnce(assessment({ workflow_run_id: "saved-initial" }));
+    api.ensureAssessment.mockResolvedValueOnce(assessment({ workflow_run_id: "saved-initial", saved_assessment: true }));
     render(<Harness />);
     const accept = await screen.findByRole("button", { name: "Accept & log Acuity 3" });
     expect(accept.disabled).toBe(false);
-    expect(api.previewAssessment).toHaveBeenCalledExactlyOnceWith("a");
+    expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
+    expect(api.previewAssessment).not.toHaveBeenCalled();
     expect(api.currentAssessment).not.toHaveBeenCalled();
     expect(api.runAssessment).not.toHaveBeenCalled();
     expect(screen.queryByText(/Run a logged assessment before recording/)).toBeNull();
     fireEvent.click(accept);
     await waitFor(() => expect(decisions.accept).toHaveBeenCalledWith("a", { workflowRunId: "saved-initial", systemPrediction: "Urgent (Yellow)" }));
   });
-  it("uses the same explicit assessment action after startup and switching patients", async () => {
+  it("keeps Decision explanation visible while the selected case is assessed automatically", async () => {
+    const opening = deferred();
+    api.ensureAssessment.mockReturnValueOnce(opening.promise);
     render(<Harness />);
-    expect(await screen.findByRole("button", { name: "Run assessment" })).toBeTruthy();
-    await screen.findByRole("button", { name: "Accept & log Acuity 3" });
+    const explain = screen.getByRole("button", { name: "Explain this decision" });
+    expect(explain.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Run assessment" })).toBeNull();
+    await act(async () => opening.resolve(assessment({ workflow_run_id: "run-current" })));
+    expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Open Patient b" }));
-    await waitFor(() => expect(api.previewAssessment).toHaveBeenCalledWith("b"));
-    await screen.findByRole("button", { name: "Accept & log Acuity 3" });
+    await waitFor(() => expect(api.ensureAssessment).toHaveBeenCalledWith("b"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Open Patient a" }));
+    await waitFor(() => expect(api.ensureAssessment.mock.calls.map(([uid]) => uid)).toEqual(["a", "b", "a"]));
     expect(api.runAssessment).not.toHaveBeenCalled();
-    const action = await screen.findByRole("button", { name: "Run assessment" });
-    fireEvent.click(action);
-    await waitFor(() => expect(api.runAssessment).toHaveBeenCalledTimes(1));
-    expect(api.runAssessment).toHaveBeenCalledWith("a");
+    expect(api.multiagentExplainCase).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Run assessment" })).toBeNull();
   });
   it("surfaces current-assessment read failure instead of enabling stale acceptance", async () => {
-    api.previewAssessment.mockRejectedValueOnce(new Error("Evidence read failed"));
+    api.ensureAssessment.mockRejectedValueOnce(new Error("Evidence read failed"));
     render(<Harness />);
-    expect(await screen.findByRole("button", { name: "Try assessment again" })).toBeTruthy();
+    const retry = await screen.findByRole("button", { name: "Try assessment again" });
     expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(true);
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(false));
     expect(api.runAssessment).not.toHaveBeenCalled();
   });
   it("invalidates a logged estimate when another staff member records newer observations", async () => {
     const props = { cases: rows, selectedUid: "a", setSelectedUid: vi.fn(), permissions, toast: vi.fn(), refresh: vi.fn() };
     const { rerender } = render(<Triage {...props} />);
-    await screen.findByRole("button", { name: "Accept & log Acuity 3" });
-    fireEvent.click(await screen.findByRole("button", { name: "Run assessment" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Accept & log Acuity 3" }).disabled).toBe(false));
-    api.previewAssessment.mockResolvedValueOnce(assessment({ final_category: "Immediate (Red)", predicted_acuity: 1, preview: true }));
+    api.ensureAssessment.mockResolvedValueOnce(assessment({ final_category: "Immediate (Red)", predicted_acuity: 1, workflow_run_id: "new-observations" }));
     const updatedRows = rows.map((row) => row.case_uid === "a" ? { ...row, workflow_state: { ...row.workflow_state, updated_at_utc: "2026-10-26T19:00:00Z", latest_triage_updates_at: "2026-10-26T19:00:00Z" } } : row);
     rerender(<Triage {...props} cases={updatedRows} />);
     const accept = await screen.findByRole("button", { name: "Accept & log Acuity 1" });
-    expect(accept.disabled).toBe(true);
+    expect(accept.disabled).toBe(false);
     expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
-    expect(api.previewAssessment).toHaveBeenCalledTimes(2);
+    expect(api.ensureAssessment).toHaveBeenCalledTimes(2);
   });
-  it("rejects a late preview after a logged assessment and submits only the displayed run", async () => {
-    const preview = deferred();
-    api.previewAssessment.mockReturnValueOnce(preview.promise);
-    render(<Harness />);
-    await waitFor(() => expect(api.previewAssessment).toHaveBeenCalledWith("a"));
-    fireEvent.click(await screen.findByRole("button", { name: "Run assessment" }));
+  it("rejects a late assessment after observations change and submits only the displayed run", async () => {
+    const old = deferred();
+    api.ensureAssessment.mockReturnValueOnce(old.promise);
+    const props = { cases: rows, selectedUid: "a", setSelectedUid: vi.fn(), permissions, toast: vi.fn(), refresh: vi.fn() };
+    const { rerender } = render(<Triage {...props} />);
+    await waitFor(() => expect(api.ensureAssessment).toHaveBeenCalledWith("a"));
+    const updatedRows = rows.map((row) => row.case_uid === "a" ? { ...row, workflow_state: { ...row.workflow_state, latest_triage_updates_at: "2026-10-26T19:00:00Z" } } : row);
+    rerender(<Triage {...props} cases={updatedRows} />);
     const accept = await screen.findByRole("button", { name: "Accept & log Acuity 3" });
     expect(accept.disabled).toBe(false);
-    await act(async () => preview.resolve(assessment({ final_category: "Standard (Green)", predicted_acuity: 4, preview: true })));
+    await act(async () => old.resolve(assessment({ final_category: "Standard (Green)", predicted_acuity: 4, workflow_run_id: "run-stale" })));
     expect(screen.queryByRole("button", { name: "Accept & log Acuity 4" })).toBeNull();
     fireEvent.click(accept);
     await waitFor(() => expect(decisions.accept).toHaveBeenCalledWith("a", { workflowRunId: "run-current", systemPrediction: "Urgent (Yellow)" }));
   });
   it("never binds a preview to a historical run on the case detail", async () => {
     api.getCase.mockResolvedValueOnce({ ...rows[0], workflow_state: { latest_workflow_run_id: "run-old" } });
+    api.ensureAssessment.mockResolvedValueOnce(assessment({ preview: true }));
     render(<Harness />);
-    const accept = await screen.findByRole("button", { name: "Accept & log Acuity 3" });
-    expect(accept.disabled).toBe(true);
-    expect(screen.getByRole("button", { name: "Run assessment" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Explain this decision" })).toBeNull();
+    expect(await screen.findByText(/A saved assessment could not be linked/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run assessment" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(true);
   });
   it("ignores detail from a previously selected patient even when it finishes last", async () => {
     const old = deferred();

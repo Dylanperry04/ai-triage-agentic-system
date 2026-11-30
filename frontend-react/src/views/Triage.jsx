@@ -97,7 +97,7 @@ export function CaseDetail({ c, presentation, canReviewAi = true, permissions, o
 const probability = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
 const findingLabel = (trace, id) => trace?.executed_rules?.find(rule => rule.id === id)?.label || id?.replaceAll("_", " ");
 
-export function AdvisoryPanel({ c, assessment, loading, loadingLabel, canStartAssessment, error, onAccept, onOverride, onEscalate, onRequestInfo, onRetry, canRunAssessment, canAccept, canOverride, canEscalate, canRequestInfo, workflowRunId, checklistDirty = false }) {
+export function AdvisoryPanel({ c, assessment, loading, loadingLabel, error, onAccept, onOverride, onEscalate, onRequestInfo, onRetry, canRunAssessment, canAccept, canOverride, canEscalate, canRequestInfo, workflowRunId, checklistDirty = false }) {
   if (!c) return null;
   if (loading) return (
     <Card style={{ padding: 16 }}>
@@ -106,21 +106,19 @@ export function AdvisoryPanel({ c, assessment, loading, loadingLabel, canStartAs
         <Spinner />
         <div style={{ fontSize: 13.5, color: T.slate, lineHeight: 1.45 }}>{loadingLabel || "Preparing the acuity estimate..."}</div>
       </div>
-      {canStartAssessment && !checklistDirty && <Btn kind="quiet" onClick={onRetry} style={{ marginTop: 12 }}>Run assessment</Btn>}
     </Card>
   );
   if (error) return (
     <Card style={{ padding: 16 }}>
       <Eyebrow style={{ marginBottom: 10 }}>Triage recommendation</Eyebrow>
       <ErrorNote>Assessment unavailable: {error}</ErrorNote>
-      {canRunAssessment && <Btn kind="quiet" style={{ width: "100%", marginTop: 10 }} onClick={onRetry}>Try assessment again</Btn>}
+      {canRunAssessment && <Btn kind="quiet" disabled={checklistDirty} style={{ width: "100%", marginTop: 10 }} onClick={onRetry}>Try assessment again</Btn>}
     </Card>
   );
   if (!assessment) return (
     <Card style={{ padding: 16 }}>
       <Eyebrow>Triage recommendation</Eyebrow>
       <div style={{ fontSize: 13, color: T.slate, lineHeight: 1.5, marginTop: 8 }}>No estimate has been calculated for this patient yet.</div>
-      {canRunAssessment && <Btn kind="quiet" style={{ width: "100%", marginTop: 12 }} onClick={onRetry}>Run model estimate</Btn>}
     </Card>
   );
   const prio = priorityFromCategory(assessment.final_category ?? assessment.predicted_acuity);
@@ -187,7 +185,6 @@ export function AdvisoryPanel({ c, assessment, loading, loadingLabel, canStartAs
       </Card>
       {anyDecision && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12 }}>
-          {!workflowRunId && canRunAssessment && <Btn kind="dark" disabled={checklistDirty} onClick={onRetry}>Run assessment</Btn>}
           {canAccept && <Btn kind="dark" onClick={onAccept} style={{ padding: "8px 10px", fontSize: 12.5 }} disabled={!prio || !workflowRunId || checklistDirty}><CheckCircle2 size={13} style={{ verticalAlign: -3, marginRight: 6 }} />{assessment.mts_assessment?.assessment_complete ? `Accept & log ${acuityLabel(prio, "Acuity —")}` : "Record assessment exception…"}</Btn>}
           {(canOverride || canEscalate) && <div style={{ display: "grid", gridTemplateColumns: canOverride && canEscalate ? "1fr 1fr" : "1fr", gap: 8 }}>
             {canOverride && <Btn kind="quiet" disabled={!workflowRunId || checklistDirty} onClick={onOverride} style={{ padding: "7px 9px", fontSize: 12.5 }}>Override…</Btn>}
@@ -369,12 +366,12 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
 const savedExplanationFallback = {
   NOT_CONFIGURED: "Saved assessment · AutoGen is not configured",
   DISABLED: "Saved assessment · AutoGen is disabled",
-  ERROR: "Saved assessment · AutoGen is temporarily unavailable",
+  ERROR: "Saved assessment · AutoGen unavailable",
   SAFETY_FAIL: "Saved assessment · AutoGen's response could not be verified",
 };
 
 /* Explain the exact displayed run. */
-export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toast }) {
+export function MultiAgentExplanation({ caseUid, assessmentKey, awaitingAssessment = false, canExplain, toast }) {
   const [state, setState] = useState("idle");   // idle | loading | done | error
   const [result, setResult] = useState(null);
   const [err, setErr] = useState(null);
@@ -390,14 +387,14 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toas
   if (!canExplain) return null;
 
   const run = () => {
-    if (state === "loading") return;
+    if (state === "loading" || awaitingAssessment) return;
     const version = ++requestVersion.current;
     setState("loading"); setErr(null); setResult(null);
     api.multiagentExplainCase(caseUid, undefined, assessmentKey)
       .then((r) => {
         if (requestVersion.current !== version) return;
         if (assessmentKey && r?.workflow_run_id !== assessmentKey) {
-          setErr("The explanation does not match the displayed assessment. Run a new assessment and try again.");
+          setErr("The explanation does not match the displayed assessment. Reopen this case and try again.");
           setState("error");
           return;
         }
@@ -430,7 +427,7 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toas
       </div>
 
       {state === "idle" && (
-        <Btn kind="quiet" style={{ width: "100%" }} onClick={run}>Explain this decision</Btn>
+        <Btn kind="quiet" disabled={awaitingAssessment} style={{ width: "100%" }} onClick={run}>Explain this decision</Btn>
       )}
 
       {state === "loading" && (
@@ -498,13 +495,14 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   const busyRef = useRef(false);
   const assessmentRequests = useRef({});
   const observedRevisions = useRef({});
+  const openedAssessmentCase = useRef(null);
   const detailRequest = useRef(0);
   const selectedUidRef = useRef(selectedUid);
   selectedUidRef.current = selectedUid;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; assessmentRequests.current = {}; detailRequest.current += 1; };
+    return () => { mounted.current = false; assessmentRequests.current = {}; openedAssessmentCase.current = null; detailRequest.current += 1; };
   }, []);
   const permissionSet = useMemo(() => new Set(permissions), [permissions]);
   const canRunAssessment = permissionSet.has("can_run_triage_assessment");
@@ -570,19 +568,18 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
     const current = () => mounted.current && selectedUidRef.current === uid && detailRequest.current === version;
     return api.getCase(uid).then((d) => { if (current()) setDetail(d); }).catch(() => { if (current()) setDetail(fallback); });
   };
-  const requestAssessment = (uid, preview = false, force = false) => {
-    // Page selection reads saved evidence or computes a non-auditing estimate.
-    // Only the explicit assessment action creates a new recorded run.
-    if (!canRunAssessment || (!force && ["loading", "previewing"].includes(assessmentRequests.current[uid]?.state))) return;
-    if (!preview && assessmentRequests.current[uid]?.state === "loading") return;
-    const request = { state: preview ? "previewing" : "loading" };
+  const requestAssessment = (uid, supersede = false) => {
+    if (!canRunAssessment || (!supersede && assessmentRequests.current[uid]?.state === "loading")) return;
+    const request = { state: "loading" };
     assessmentRequests.current[uid] = request;
     const current = () => mounted.current && assessmentRequests.current[uid] === request;
     setAssessState((s) => ({ ...s, [uid]: request.state }));
-    const pending = preview ? api.previewAssessment(uid) : api.runAssessment(uid);
-    pending
+    api.ensureAssessment(uid)
       .then((result) => {
         if (!current()) return;
+        if (!result?.workflow_run_id || result.preview === true || (result.case_uid && result.case_uid !== uid)) {
+          throw new Error("A saved assessment could not be linked to this case.");
+        }
         request.state = "done";
         setAssessments((m) => ({ ...m, [uid]: result }));
         setAssessState((s) => ({ ...s, [uid]: "done" }));
@@ -590,50 +587,53 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
       .catch((e) => {
         if (!current()) return;
         request.state = "error";
-        setAssessState((s) => ({ ...s, [uid]: preview ? "preview_failed" : e.detail || e.message }));
+        setAssessState((s) => ({ ...s, [uid]: e.detail || e.message || "The assessment could not be saved." }));
       });
   };
-  const runAssess = (uid, force = false) => requestAssessment(uid, false, force);
 
   useEffect(() => {
     setDetail(current => current?.case_uid === sel?.case_uid ? current : null);
     detailRequest.current += 1;
-    if (!sel) return;
+    if (!sel) { openedAssessmentCase.current = null; return; }
     loadDetail(sel.case_uid, sel);
+    return () => { detailRequest.current += 1; };
+  }, [sel?.case_uid, sel?.workflow_state?.updated_at_utc]);
+
+  useEffect(() => {
+    if (!sel || !canRunAssessment) { openedAssessmentCase.current = null; return; }
+    if (checklistState.dirty || checklistState.busy) return;
+    const openingCase = openedAssessmentCase.current !== sel.case_uid;
+    openedAssessmentCase.current = sel.case_uid;
     const observedAt = sel.workflow_state?.latest_triage_updates_at || "";
     const previousObservedAt = observedRevisions.current[sel.case_uid];
     observedRevisions.current[sel.case_uid] = observedAt;
     const assessmentAt = Date.parse(assessments[sel.case_uid]?.assessment_timestamp_utc || "");
     const changedObservations = previousObservedAt !== undefined && previousObservedAt !== observedAt;
     const currentAssessmentIsNewer = Number.isFinite(assessmentAt) && assessmentAt >= Date.parse(observedAt);
-    if (canRunAssessment && changedObservations && !currentAssessmentIsNewer) {
+    if (changedObservations && !currentAssessmentIsNewer) {
       // A different staff member may update observations while this screen is
-      // open. Invalidate both cached and pending estimates before showing new
-      // detail; a fresh preview still needs a logged run before any decision.
+      // open. Invalidate both cached and pending estimates before showing new evidence.
       setAssessments((m) => { const next = { ...m }; delete next[sel.case_uid]; return next; });
-      requestAssessment(sel.case_uid, true, true);
-      return () => { detailRequest.current += 1; };
+      requestAssessment(sel.case_uid, true);
+      return;
     }
     const savedId = sel.workflow_state?.latest_workflow_run_id;
-    if (canRunAssessment && (!assessments[sel.case_uid]
-        || (savedId && savedId !== assessments[sel.case_uid]?.workflow_run_id))) {
-      requestAssessment(sel.case_uid, true);
+    const savedAssessmentAt = Date.parse(sel.workflow_state?.latest_assessment_at || "");
+    const newerSavedRun = savedId && savedId !== assessments[sel.case_uid]?.workflow_run_id
+      && (!Number.isFinite(assessmentAt) || !Number.isFinite(savedAssessmentAt) || savedAssessmentAt >= assessmentAt);
+    if (openingCase || newerSavedRun) {
+      requestAssessment(sel.case_uid, !openingCase && !!newerSavedRun);
     }
-    return () => { detailRequest.current += 1; };
-  }, [sel?.case_uid, sel?.workflow_state?.updated_at_utc, sel?.workflow_state?.latest_triage_updates_at, sel?.workflow_state?.latest_workflow_run_id, canRunAssessment]);
+  }, [sel?.case_uid, sel?.workflow_state?.latest_triage_updates_at, sel?.workflow_state?.latest_workflow_run_id, sel?.workflow_state?.latest_assessment_at, canRunAssessment, checklistState.dirty, checklistState.busy]);
 
   const a = sel ? assessments[sel.case_uid] : null;
   const selectedAssessState = sel ? assessState[sel.case_uid] : null;
-  const selectedAssessError = selectedAssessState === "preview_failed"
-    ? "The estimate preview did not complete. Run the model estimate again."
-    : selectedAssessState && !["loading", "done", "previewing"].includes(selectedAssessState) ? selectedAssessState : null;
-  const selectedAssessLoading = selectedAssessState === "loading" || selectedAssessState === "previewing";
-  const selectedLoadingLabel = selectedAssessState === "loading"
-    ? "Running validation, rules, model prediction, and safety review..."
-    : "Preparing the model estimate...";
+  const selectedAssessError = selectedAssessState && !["loading", "done"].includes(selectedAssessState) ? selectedAssessState : null;
+  const selectedAssessLoading = selectedAssessState === "loading"
+    || (!selectedAssessError && (!a || openedAssessmentCase.current !== sel?.case_uid));
   const sysPred = a?.final_category ?? (a?.predicted_acuity != null ? String(a.predicted_acuity) : null);
   // A decision may refer only to the exact assessment currently displayed.
-  const workflowRunId = a?.workflow_run_id || null;
+  const workflowRunId = selectedAssessLoading || selectedAssessError ? null : a?.workflow_run_id || null;
   const advance = () => { const i = queue.findIndex((c) => c.case_uid === sel?.case_uid); const nxt = queue[i + 1] || queue[0]; setSelectedUid(nxt && nxt.case_uid !== sel?.case_uid ? nxt.case_uid : null); };
 
   /* decidedAcuity is passed EXPLICITLY by each caller and forwarded to
@@ -661,7 +661,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
     /* The backend merged the new observations into workflow state; the advisory
        and detail must be recomputed against them. */
     setAssessments((m) => { const n = { ...m }; delete n[sel.case_uid]; return n; });
-    if (canRunAssessment) runAssess(sel.case_uid, true);
+    if (canRunAssessment) requestAssessment(sel.case_uid, true);
     loadDetail(sel.case_uid);
     refresh();
     toast("Observations recorded", `${patientWithEncounter(sel)}: ${result.result_summary || result.change_summary || "the reviewing clinician has been notified."}`);
@@ -698,18 +698,18 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
             observedRevisions.current[uid] = result.checklist.expected_observations_at;
             setAssessments(m => ({ ...m, [uid]: null }));
             loadDetail(uid); refresh?.();
-            if (canRunAssessment && reassess) runAssess(uid, true);
+            if (canRunAssessment && reassess) requestAssessment(uid, true);
           }} />
       </Card>
       {!isObservationOnlyView && <div id="triage-recommendation" className="triage-advisory" tabIndex={-1} style={{ width: 330, flexShrink: 0, overflowY: "auto", paddingRight: 2 }}>
-        {canRunAssessment && <AdvisoryPanel c={sel} assessment={a} loading={selectedAssessLoading} loadingLabel={selectedLoadingLabel} canStartAssessment={selectedAssessState === "previewing"} error={selectedAssessError}
+        {canRunAssessment && <AdvisoryPanel c={sel} assessment={a} loading={selectedAssessLoading} error={selectedAssessError}
           checklistDirty={checklistState.dirty} canRunAssessment={canRunAssessment} canAccept={canAccept} canOverride={canOverride} canEscalate={canEscalate} canRequestInfo={canRequestInfo} workflowRunId={workflowRunId}
           onAccept={() => !a?.mts_assessment?.assessment_complete ? (setReason(""), setModal("assessment_exception")) : doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred }), `${acuityLabel(priorityFromCategory(sysPred), "Acuity —")} logged`, `${patientWithEncounter(sel)} moved to the review queue.`, priorityFromCategory(sysPred))}
           onOverride={() => { setOvCat(priorityFromCategory(sysPred) || 3); setModal("override"); }}
           onEscalate={() => setModal("escalate")}
           onRequestInfo={() => { setInfoFields([]); setModal("info"); }}
-          onRetry={() => runAssess(sel.case_uid, true)} />}
-        {canRunAssessment && sel && !selectedAssessLoading && workflowRunId && <MultiAgentExplanation key={`${sel.case_uid}:${workflowRunId}`} caseUid={sel.case_uid} assessmentKey={workflowRunId} canExplain={canExplainAcuity} toast={toast} />}
+          onRetry={() => requestAssessment(sel.case_uid)} />}
+        {canRunAssessment && sel && <MultiAgentExplanation key={`${sel.case_uid}:${workflowRunId}`} caseUid={sel.case_uid} assessmentKey={workflowRunId} awaitingAssessment={!workflowRunId} canExplain={canExplainAcuity} toast={toast} />}
       </div>}
 
       {pendingNavigation && <Modal title="Discard unsaved checklist changes?" onClose={() => { if (!checklistState.busy) setPendingNavigation(null); }}>

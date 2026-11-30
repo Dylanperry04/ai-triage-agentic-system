@@ -8,6 +8,7 @@ vi.mock("../api.js", () => ({
     mtsChecklist: vi.fn(uid => Promise.resolve(checklistResponse(uid))),
     currentAssessment: vi.fn(() => Promise.resolve({ assessment: null })),
     previewAssessment: vi.fn(() => new Promise(() => {})),
+    ensureAssessment: vi.fn(() => new Promise(() => {})),
     runAssessment: vi.fn(() => Promise.resolve({ final_category: "Urgent (Yellow)" })),
     getCase: vi.fn((uid) => Promise.resolve({
       case_uid: uid,
@@ -102,14 +103,15 @@ describe("Triage model estimate loading", () => {
     fireEvent.click(screen.getByRole("button", { name: /Open Patient Accepted/ }));
     expect(await screen.findByText("Record / update vitals")).toBeTruthy();
     expect(api.previewAssessment).not.toHaveBeenCalled();
+    expect(api.ensureAssessment).not.toHaveBeenCalled();
   });
 
   it("requests an ML estimate only for the selected patient on initial load", async () => {
     render(<Harness />);
 
     expect(await screen.findByText("Triage recommendation")).toBeTruthy();
-    await waitFor(() => expect(api.previewAssessment).toHaveBeenCalledTimes(1));
-    expect(api.previewAssessment).toHaveBeenCalledWith("case-1");
+    await waitFor(() => expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("case-1"));
+    expect(api.previewAssessment).not.toHaveBeenCalled();
   });
 
   it("does not expose the old loaded-count label", async () => {
@@ -120,11 +122,11 @@ describe("Triage model estimate loading", () => {
   });
 
   it("ignores string safety flags from the model estimate without crashing", async () => {
-    api.previewAssessment.mockResolvedValueOnce({
+    api.ensureAssessment.mockResolvedValueOnce({
       final_category: "Very Urgent (Orange)",
       ml_prediction_available: true,
       confidence: 0.44,
-      preview: true,
+      workflow_run_id: "case-1-run",
       safety_flags: "PROVISIONAL_MTS_CATEGORY_PENDING_CLINICIAN_REVIEW",
     });
 
@@ -138,11 +140,11 @@ describe("Triage model estimate loading", () => {
   });
 
   it("keeps the unreviewed queue in arrival order after an estimate appears", async () => {
-    api.previewAssessment.mockResolvedValueOnce({
+    api.ensureAssessment.mockResolvedValueOnce({
       final_category: "Immediate (Red)",
       ml_prediction_available: true,
       confidence: 0.91,
-      preview: true,
+      workflow_run_id: "first-run",
     });
     const outOfOrder = [
       { ...cases[2], case_uid: "late", patient_display_label: "Patient Late", queue_metadata: { intime: "2180-01-01 10:20:00" } },
@@ -152,7 +154,7 @@ describe("Triage model estimate loading", () => {
 
     const { container } = render(<Harness caseRows={outOfOrder} />);
     expect(await screen.findByText("Patient First")).toBeTruthy();
-    await waitFor(() => expect(api.previewAssessment).toHaveBeenCalledWith("first"));
+    await waitFor(() => expect(api.ensureAssessment).toHaveBeenCalledWith("first"));
     await screen.findByText("Immediate");
 
     const text = container.textContent;
@@ -161,7 +163,7 @@ describe("Triage model estimate loading", () => {
   });
 
   it("shows the selected acuity without the hidden decision-rule explanation", async () => {
-    api.previewAssessment.mockResolvedValueOnce({
+    api.ensureAssessment.mockResolvedValueOnce({
       final_category: "Urgent (Yellow)", mts_assessment: { assessment_complete: true },
       predicted_acuity: 3,
       ml_prediction_available: true,
@@ -172,7 +174,7 @@ describe("Triage model estimate loading", () => {
       override_applied: true,
       override_note: "Deterministic CRITICAL vital override: CRITICAL_HEART_RATE_ABOVE_130.",
       class_probabilities: { "1": 0.024, "2": 0.121, "3": 0.31, "4": 0.42, "5": 0.125 },
-      preview: true,
+      workflow_run_id: "case-1-run",
     });
 
     render(<Harness />);

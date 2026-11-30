@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import math
 
+from app.rules.discriminators import VITAL_DISCRIMINATORS, _OPERATORS
 from app.rules.mts_catalog import CHARTS
 
 
@@ -14,6 +15,8 @@ _VITAL_MEASUREMENTS = {
     "temperature": ("temperature", "C", " °C"),
 }
 _MTS_LABELS = {rule["id"]: rule["label"] for chart in CHARTS.values() for rule in chart["rules"]}
+_VITAL_RULES = {rule.code: rule for rule in VITAL_DISCRIMINATORS}
+_CRITERION_TEXT = {"<": "below", ">": "above", ">=": "at or above"}
 
 
 @dataclass(frozen=True)
@@ -60,7 +63,7 @@ def _model_reason(model, selection, ml, *, determines_advisory):
     return f"{prefix}.", links
 
 
-def _vital_readings(matches):
+def _vital_readings(matches, *, include_trigger=False):
     readings = {}
     for item in matches:
         field = item.get("field")
@@ -68,11 +71,68 @@ def _vital_readings(matches):
         value = item.get("observed_value")
         if description and type(value) in (int, float) and math.isfinite(value) and item.get("unit") == description[1]:
             label, _, suffix = description
-            readings[field] = f"{label} {value:g}{suffix}"
-    return ", ".join(list(readings.values())[:3])
+            rule = _VITAL_RULES.get(item.get("code"))
+            if rule and rule.field == field:
+                label = rule.label.lower()
+            op = item.get("operator")
+            threshold = item.get("threshold")
+            compare = _OPERATORS.get(op)
+            display = round(value, 2)
+            if compare and type(threshold) in (int, float) and math.isfinite(threshold):
+                if compare(value, threshold) != compare(display, threshold):
+                    display = value
+                if include_trigger and compare(value, threshold):
+                    readings[field] = f"{label} ({display!s}{suffix}, {_CRITERION_TEXT[op]} {threshold:g}{suffix})"
+                    continue
+            readings[field] = f"{label} {display:g}{suffix}"
+    return _join_readings(list(readings.values())[:2 if include_trigger else 3])
 
 
-def recorded_decision_facts(evidence) -> dict[str, ExplanationFact]:
+def _join_readings(values):
+    if len(values) < 2:
+        return "".join(values)
+    return ", ".join(values[:-1]) + " and " + values[-1]
+
+
+def _model_input_label(field, value):
+    if field == "presenting_complaint":
+        return f"the recorded complaint ({value.lower()})"
+    if field == "time_bin":
+        return f"the recorded arrival time band ({value.lower()})"
+    if field == "season":
+        return f"the recorded arrival season ({value.lower()})"
+    if field == "age":
+        return f"age ({value:g} years)"
+    if field == "pain":
+        return f"pain score ({value:g}/10)"
+    if field == "dbp":
+        return f"diastolic blood pressure ({value:g} mmHg)"
+    label, _, suffix = _VITAL_MEASUREMENTS[field]
+    if field == "temperature":
+        value = round((value - 32) * 5 / 9, 2)
+    return f"{label} ({value:g}{suffix})"
+
+
+def _model_driver_fact(evidence, acuity):
+    if not evidence or evidence["selected_acuity"] != acuity:
+        return None
+    supports, opposes, links = [], [], []
+    for index, item in enumerate(evidence["drivers"]):
+        group = supports if item["score_contribution"] > 0 else opposes
+        group.append(_model_input_label(item["field"], item["value"]))
+        links.append(("model_driver", f"/model_driver_evidence/drivers/{index}"))
+    alternative = evidence["comparison_acuity"]
+    if supports:
+        text = f"In the model, {_join_readings(supports)} favoured Acuity {acuity} over Acuity {alternative}."
+        if opposes:
+            opposing_inputs = _join_readings(opposes)
+            text += f" {opposing_inputs[0].upper() + opposing_inputs[1:]} favoured Acuity {alternative}."
+    else:
+        text = f"The strongest inputs in the model comparison favoured Acuity {alternative}, including {_join_readings(opposes)}."
+    return ExplanationFact(text, tuple(links))
+
+
+def recorded_decision_facts(evidence, model_drivers=None) -> dict[str, ExplanationFact]:
     """Explain recorded decision stages and retain exact paths into their source."""
     final = evidence.get("final_acuity_assessment")
     if not isinstance(final, dict) or "final_acuity" not in final:
@@ -108,6 +168,9 @@ def recorded_decision_facts(evidence) -> dict[str, ExplanationFact]:
         if advisory == ml:
             links.extend(advisory_links)
         facts["model"] = ExplanationFact(reason, tuple(links))
+        driver_fact = _model_driver_fact(model_drivers, ml)
+        if driver_fact:
+            facts["model_drivers"] = driver_fact
     elif available is False:
         facts["model"] = ExplanationFact("No model estimate was available for this assessment.",
                                          (("model_estimate", "/ml_research_estimate/available"),))
@@ -120,7 +183,7 @@ def recorded_decision_facts(evidence) -> dict[str, ExplanationFact]:
         if ml is not None and floor >= ml:
             raise ValueError("The recorded vital safeguard did not increase urgency")
         before_mts = floor
-        readings = _vital_readings(decisive)
+        readings = _vital_readings(decisive, include_trigger=True)
         action = "raised the recommendation to" if ml is not None else "established"
         detail = f" after the recorded checks matched for {readings}" if readings else " after a recorded vital check matched"
         links = [("vital_safeguard", "/discriminator_evidence/decisive")]
@@ -134,11 +197,18 @@ def recorded_decision_facts(evidence) -> dict[str, ExplanationFact]:
         readings = _vital_readings(item for item in (vital.get("matched") or [])
                                   if item.get("status") == "matched" and _priority(item.get("priority")) == floor)
         if readings:
+            relation = (f"The model was already more urgent than Acuity {floor}, which the vital checks supported"
+                        if ml < floor else f"The vital checks also supported Acuity {floor}")
             facts["vital_context"] = ExplanationFact(
-                f"The strongest vital checks matched Acuity {floor} ({readings}).",
+                f"{relation} based on {readings}.",
                 (("matched_vitals", "/discriminator_evidence/matched"),),
-                required=False,
             )
+    elif vital.get("status") == "EVALUATED" and not vital.get("matched") and any(
+        item.get("status") == "not_matched" for item in (vital.get("evaluated") or [])
+    ):
+        facts["vital_context"] = ExplanationFact("No recorded vital measurement triggered a safety escalation.",
+                                                  (("vital_checks", "/discriminator_evidence/evaluated"),),
+                                                  required=False)
     if mts_applied:
         floor = _priority(mts.get("candidate_priority"))
         if floor is None or floor != advisory or (before_mts is not None and floor >= before_mts):
@@ -171,8 +241,7 @@ def recorded_decision_facts(evidence) -> dict[str, ExplanationFact]:
                                               (("mts_status", "/mts_assessment/status"),))
     elif mts.get("status") == "awaiting_nurse_checklist" or mts.get("assessment_complete") is False:
         facts["checklist"] = ExplanationFact("The saved MTS checklist was incomplete.",
-                                              (("mts_status", "/mts_assessment/status"),),
-                                              required=mts_applied or advisory is None)
+                                              (("mts_status", "/mts_assessment/status"),))
     return facts
 
 

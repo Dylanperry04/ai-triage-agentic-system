@@ -84,5 +84,6 @@ def save_explanation(case_uid, workflow_run_id, response):
         "generation_reason": response.get("generation_reason"),
         "explanation_source": response.get("explanation_source"),
         "explanation_policy": response.get("explanation_policy"),
-        "evidence_links": response.get("evidence_links") or []})
+        "evidence_links": response.get("evidence_links") or [],
+        "model_driver_evidence": response.get("model_driver_evidence")})
     return record["record_id"]

@@ -103,6 +103,11 @@ describe("read-only preview assessment", () => {
     await api.runAssessment("case-9");
     expect(calls.at(-1).url).toBe("/cases/case-9/assessments");
   });
+  it("ensures a saved assessment in one auditing request", async () => {
+    await api.ensureAssessment("case-9");
+    expect(calls.at(-1).url).toBe("/cases/case-9/assessments?prefer_saved=true");
+    expect(calls.at(-1).opts.method).toBe("POST");
+  });
 });
 
 describe("durable notification API", () => {

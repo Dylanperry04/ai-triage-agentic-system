@@ -65,6 +65,69 @@ def test_nursing_checklist_is_in_exact_run_and_audit_then_can_only_raise_recomme
     assert state["mts_checklist_requires_assessment"] is False
 
 
+def test_opening_a_case_saves_one_automatic_run_per_observation_version(client):
+    from app.storage.workflow_run_repository import read_workflow_runs
+
+    case = uid()
+    path = settings.processed_dir / "workflow_runs.jsonl"
+    automatic = f"/cases/{case}/assessments?prefer_saved=true"
+    preview = client.post(automatic + "&preview=true", headers=headers()).json()
+    assert preview["preview"] is True
+    assert not path.exists()
+    assert client.post(automatic, headers=headers("ed_nurse")).status_code == 403
+    first = client.post(automatic, headers=headers()).json()
+    reopened = client.post(automatic, headers=headers()).json()
+    assert first["workflow_run_id"] == reopened["workflow_run_id"]
+    assert reopened["saved_assessment"] is True
+    assert reopened["workflow_state"]["assessment_run_by_role"] == "system"
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers("ed_nurse"), json=checklist(client, case))
+    assert saved.status_code == 200
+    after_edit = client.post(automatic, headers=headers()).json()
+    assert after_edit["workflow_run_id"] != first["workflow_run_id"]
+    assert client.post(automatic, headers=headers()).json()["workflow_run_id"] == after_edit["workflow_run_id"]
+    audit = read_workflow_runs(path, strict=True)
+    assert len(audit) == 2
+    for run in audit:
+        assert run.assessment_execution_mode == "automatic_case_assessment"
+        assert run.performed_by_actor_type == "system"
+        assert run.assessment_triggered_by_role == "triage_nurse"
+        assert run.assessment_triggered_by_user_id
+
+
+def test_saved_explanation_records_verified_drivers_from_the_actual_model(client, monkeypatch):
+    from app.ml.decision_drivers import METHOD, saved_model_drivers
+    from app.storage.mts_repository import read_records
+    from app.storage.workflow_run_repository import read_workflow_run
+
+    case = uid()
+    result = client.post(f"/cases/{case}/assessments?prefer_saved=true", headers=headers()).json()
+    run_id = result["workflow_run_id"]
+    saved = read_workflow_run(settings.processed_dir / "workflow_runs.jsonl", run_id, case, strict=True)
+    decision = saved["explanation_evidence"]["ml_research_estimate"]
+    assert decision["available"] is True
+
+    async def verify_payload(facts):
+        assert facts["model_drivers"].required is True
+        return {"status": "PASS", "fact_ids": [key for key, fact in facts.items() if fact.required]}
+
+    monkeypatch.delenv("ALTER_DISABLE_MULTIAGENT_EXPLANATION", raising=False)
+    monkeypatch.setattr("app.agents.autogen_multi_agent_team.run_recorded_decision_team", verify_payload)
+    response = client.post(f"/cases/{case}/multiagent-explanations", headers=headers(), json={"workflow_run_id": run_id})
+    assert response.status_code == 200, response.text
+    explanation = response.json()
+    drivers = explanation["model_driver_evidence"]
+    assert drivers["method"] == METHOD
+    assert drivers["selected_acuity"] == decision["predicted_mimic_acuity"]
+    assert drivers["comparison_acuity"] != drivers["selected_acuity"]
+    assert drivers["drivers"] and all(item["value"] == saved["input_snapshot"][item["field"]] for item in drivers["drivers"])
+    assert "in the model" in explanation["final_explanation"].lower()
+    audit = next(row for row in read_records("mts_explanation") if row["record_id"] == explanation["explanation_id"])
+    assert audit["workflow_run_id"] == run_id
+    assert audit["model_driver_evidence"] == drivers
+    decision["mimic_acuity_probabilities"]["3"] += 0.02
+    assert saved_model_drivers(saved) is None
+
+
 @pytest.mark.parametrize("role", ["researcher", "governance_auditor", "ed_doctor"])
 def test_roles_without_nursing_observation_permission_cannot_change_checklists(client, role):
     case = uid()

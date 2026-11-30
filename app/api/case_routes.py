@@ -1108,14 +1108,15 @@ def run_assessment(case_uid: str,
     colouring / ordering) and does NOT write a workflow-run audit record. It is
     used when a UI needs a case's provisional category without recording that a
     clinician reviewed the case — rendering a queue must not create
-    review evidence. Preview callers can use prefer_saved=true to restore
-    current saved evidence in the same request. The default is the real assessment action
-    a clinician takes on an opened case, and it IS audited.
+    review evidence. ``prefer_saved=true`` reuses the current recorded run when
+    one matches. In non-preview mode it creates an automatic assessment only
+    when the case needs one. An explicit run without either flag stays audited
+    as a clinician-initiated assessment.
     """
     rc = _resolve_or_404(case_uid)
     workflow_state = _latest_workflow_state(rc.case_uid)
     case = EDTriageCase(**_case_dict_with_workflow_updates(rc.case, workflow_state))
-    if preview and prefer_saved:
+    if prefer_saved:
         if not authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION):
             raise HTTPException(403, "Permission is required to view the saved assessment.")
         saved = _saved_current_assessment(rc, workflow_state, case)
@@ -1141,6 +1142,8 @@ def run_assessment(case_uid: str,
     _rec = build_workflow_run_record(
         result, run_id=str(_uuid.uuid4()),
         timestamp_utc=datetime.now(timezone.utc).isoformat(), ctx=ctx)
+    if prefer_saved:
+        _attribute_automatic_assessment(_rec, ctx, "automatic_case_assessment", "ALTER automatic assessment")
     append_workflow_run(_settings.processed_dir / "workflow_runs.jsonl", _rec)
     previous_state = _latest_workflow_state(rc.case_uid)
     system_acuity = _rec.final_acuity or _rec.predicted_mimic_acuity
@@ -1165,7 +1168,8 @@ def run_assessment(case_uid: str,
             "latest_model_sha256": _rec.model_sha256,
             "assessment_previous_system_acuity": previous_state.get("latest_system_acuity"),
             "assessment_new_system_acuity": system_acuity,
-            "assessment_run_by_role": _primary_role(ctx),
+            "assessment_run_by_role": _rec.performed_by_role if prefer_saved else _primary_role(ctx),
+            "assessment_execution_mode": _rec.assessment_execution_mode,
             "reassessment_notification_pending": False,
             **_actor_identity(ctx),
         },
@@ -1176,6 +1180,21 @@ def run_assessment(case_uid: str,
         "workflow_state": assessment_state,
     })
     return out
+
+
+def _attribute_automatic_assessment(record, ctx: AuthContext, mode: str, display_name: str) -> None:
+    record.assessment_triggered_by_user_id = record.performed_by_user_id
+    record.assessment_triggered_by_display_name = record.performed_by_display_name
+    record.assessment_triggered_by_role = _primary_role(ctx)
+    record.assessment_triggered_by_identity_verified = record.performed_by_identity_verified
+    record.assessment_trigger_auth_source = record.auth_source
+    record.performed_by_user_id = "alter-system"
+    record.performed_by_display_name = display_name
+    record.performed_by_role = "system"
+    record.performed_by_identity_verified = False
+    record.performed_by_actor_type = "system"
+    record.auth_source = "internal_automatic_workflow"
+    record.assessment_execution_mode = mode
 
 
 class ExplanationRequest(BaseModel):
@@ -1272,16 +1291,21 @@ async def multiagent_explain_case(
         raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
 
     if explain_saved_decision:
+        from starlette.concurrency import run_in_threadpool
         from app.agents.recorded_explanation import recorded_decision_facts
         from app.agents.autogen_multi_agent_team import run_recorded_decision_team
+        from app.ml.decision_drivers import saved_model_drivers
 
+        model_drivers = await run_in_threadpool(saved_model_drivers, record)
         try:
-            facts = recorded_decision_facts(gate.minimised_evidence or {})
+            facts = recorded_decision_facts(gate.minimised_evidence or {}, model_drivers)
         except (TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise HTTPException(status_code=409, detail="Saved decision evidence is inconsistent or incomplete.") from exc
         generation = ({"status": "DISABLED", "reason": "operator_disabled"} if _multiagent_acuity_explanation_disabled()
                       else await run_recorded_decision_team(facts))
         out = safe_dto.safe_recorded_explanation_response(rc.case_uid, rc.source_dataset, facts, generation)
+        if model_drivers:
+            out["model_driver_evidence"] = model_drivers
     else:
         from app.agents.autogen_multi_agent_team import run_case_uid_team_explanation
         team_result = await run_case_uid_team_explanation(
@@ -2221,22 +2245,7 @@ def followup_case(case_uid: str, body: FollowupBody,
     # The ED Nurse performed the observation update; ALTER automatically ran
     # the dependent advisory. Preserve both facts instead of attributing the
     # protected assessment action to a role that cannot run assessments.
-    new_run_record.assessment_triggered_by_user_id = getattr(ctx, "user_id", None)
-    new_run_record.assessment_triggered_by_display_name = (
-        getattr(ctx, "display_name", None) or getattr(ctx, "user_id", None)
-    )
-    new_run_record.assessment_triggered_by_role = _primary_role(ctx)
-    new_run_record.assessment_triggered_by_identity_verified = bool(
-        getattr(ctx, "authenticated", False)
-    ) and not bool(getattr(ctx, "is_demo_stub", False))
-    new_run_record.assessment_trigger_auth_source = getattr(ctx, "source", None)
-    new_run_record.performed_by_user_id = "alter-system"
-    new_run_record.performed_by_display_name = "ALTER automatic reassessment"
-    new_run_record.performed_by_role = "system"
-    new_run_record.performed_by_identity_verified = False
-    new_run_record.performed_by_actor_type = "system"
-    new_run_record.auth_source = "internal_automatic_workflow"
-    new_run_record.assessment_execution_mode = "automatic_followup_after_observations"
+    _attribute_automatic_assessment(new_run_record, ctx, "automatic_followup_after_observations", "ALTER automatic reassessment")
     try:
         append_workflow_run(
             _settings.processed_dir / "workflow_runs.jsonl", new_run_record,

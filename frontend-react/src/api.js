@@ -156,6 +156,7 @@ export const api = {
     post(`/notifications/${encodeURIComponent(notificationId)}/acknowledge`),
   notificationHealth: () => get("/notifications/system/health"),
   runAssessment: (uid) => post(`/cases/${encodeURIComponent(uid)}/assessments`),
+  ensureAssessment: (uid) => post(`/cases/${encodeURIComponent(uid)}/assessments?prefer_saved=true`),
   /* Read-only acuity for queue colouring: computes the advisory
      category WITHOUT writing a workflow-run audit record, so rendering or
      scrolling a queue never creates review evidence or clinician attribution. */

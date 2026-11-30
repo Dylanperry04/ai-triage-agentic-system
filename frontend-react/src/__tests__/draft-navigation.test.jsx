@@ -9,7 +9,7 @@ vi.mock("../api.js", () => ({
   api: {
     authSession: vi.fn(), systemMeta: vi.fn(), listCases: vi.fn(), getCase: vi.fn(),
     notifications: vi.fn(), markNotificationRead: vi.fn(), mtsChecklist: vi.fn(),
-    saveMtsChecklist: vi.fn(), currentAssessment: vi.fn(), previewAssessment: vi.fn(), runAssessment: vi.fn(), workflowQueue: vi.fn(),
+    saveMtsChecklist: vi.fn(), ensureAssessment: vi.fn(), workflowQueue: vi.fn(),
   },
   decisions: {},
   setDemoIdentity: vi.fn(),
@@ -33,8 +33,7 @@ beforeEach(() => {
   ] });
   api.markNotificationRead.mockResolvedValue({});
   api.workflowQueue.mockResolvedValue({ rows: [] });
-  api.currentAssessment.mockResolvedValue({ assessment: null });
-  api.previewAssessment.mockResolvedValue({ final_category: "3", ml_prediction_available: true });
+  api.ensureAssessment.mockImplementation(async uid => ({ case_uid: uid, workflow_run_id: `run-${uid}`, final_category: "3", ml_prediction_available: true }));
   api.mtsChecklist.mockImplementation(async uid => checklistResponse(uid));
   api.saveMtsChecklist.mockImplementation(async (uid, body) => ({
     status: "saved", revision: "revision-2", checklist: { ...body, expected_observations_at: null },
@@ -65,7 +64,7 @@ it("keeps a positive draft on keyboard cancellation and guards a browser reload"
   window.dispatchEvent(unload);
   expect(unload.defaultPrevented).toBe(true);
   expect(api.saveMtsChecklist).not.toHaveBeenCalled();
-  expect(api.runAssessment).not.toHaveBeenCalled();
+  expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
 });
 
 it("waits for a successful save before navigating and keeps a failed draft intact", async () => {
@@ -82,7 +81,7 @@ it("waits for a successful save before navigating and keeps a failed draft intac
     observations: expect.objectContaining({ airway_compromise: expect.objectContaining({ state: "assessed", value: true }) }),
   }));
   expect(screen.queryByLabelText("Airway compromise")).toBeNull();
-  expect(api.runAssessment).not.toHaveBeenCalled();
+  expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
 });
 
 it("keeps a searched-out draft and requires confirmation for notifications and sign-out", async () => {

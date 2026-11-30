@@ -107,6 +107,19 @@ def test_explanation_attributes_the_threshold_and_both_urgency_changes_to_their_
     assert {"claim": "mts_finding", "path": "/mts_assessment/executed_rules/1"} in links
 
 
+def test_decisive_high_heart_rate_names_the_finding_and_preserves_a_threshold_adjacent_value():
+    from app.agents.recorded_explanation import recorded_decision_facts, render_recorded_explanation
+
+    evidence = {"final_acuity_assessment": {"final_acuity": 1}, "discriminator_evidence": {
+        "override_applied": True, "safety_floor_acuity": 1, "decisive": [{
+            "code": "EXTREME_TACHYCARDIA_HR_ABOVE_150", "status": "matched", "priority": 1,
+            "field": "heartrate", "observed_value": 150.0001, "unit": "bpm", "operator": ">", "threshold": 150,
+        }],
+    }}
+    text, _ = render_recorded_explanation(recorded_decision_facts(evidence))
+    assert "very high heart rate (150.0001 bpm, above 150 bpm)" in text
+
+
 @pytest.mark.parametrize("selection", [None, [], ["model", "unknown"], ["model", "model"]])
 def test_invalid_team_selection_returns_only_saved_facts(selection):
     from app.agents.recorded_explanation import recorded_decision_facts
@@ -137,7 +150,7 @@ def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monk
 
     client = ObservedClient([
         "Use the model fact.", "The case observations are missing.", "Include the matched safety check as context.",
-        '{"fact_ids":["model","vital_context"]}',
+        '{"fact_ids":["model","vital_context","checklist"]}',
     ])
     monkeypatch.setattr(autogen_multi_agent_team, "load_azure_config", lambda: {"fixture": True})
     monkeypatch.setattr(autogen_multi_agent_team, "build_model_client", lambda _: client)
@@ -162,9 +175,10 @@ def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monk
     assert "case-a" not in str(messages)
     assert out["generation_status"] == "PASS"
     assert out["explanation_source"] == "autogen_verified_evidence"
+    assert "already more urgent than Acuity 2" in out["final_explanation"]
     assert "oxygen saturation 87.1%" in out["final_explanation"]
     assert "The case observations are missing" not in out["final_explanation"]
-    assert "checklist was incomplete" not in out["final_explanation"]
+    assert "checklist was incomplete" in out["final_explanation"]
     assert out["workflow_run_id"] == "old-run"
 
 
