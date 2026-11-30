@@ -20,6 +20,28 @@ if [ "${#missing[@]}" -gt 0 ]; then
   exit 1
 fi
 
+inspect_provider_scope() {
+  local endpoint accounts match
+  endpoint="$(az webapp config appsettings list "${web_args[@]}" \
+    --query "[?name=='AZURE_OPENAI_ENDPOINT'].value | [0]" --output tsv)"
+  if [[ ! "$endpoint" =~ ^https://([A-Za-z0-9-]+)\.(openai\.azure\.com|cognitiveservices\.azure\.com|services\.ai\.azure\.com)(/|$) ]]; then
+    echo "The provider endpoint could not be matched to an Azure OpenAI account name."
+    return
+  fi
+  local resource_name="${BASH_REMATCH[1]}"
+  if ! accounts="$(az cognitiveservices account list --subscription "${EXPECTED_SUBSCRIPTION_ID}" \
+    --query '[].{name:name,local_auth_disabled:properties.disableLocalAuth}' --output json 2>/dev/null)"; then
+    echo "The EDTRIAGE deployment identity could not read Azure AI accounts in its subscription."
+    return
+  fi
+  match="$(jq -c --arg name "$resource_name" '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))] | .[0]' <<< "$accounts")"
+  if [ "$match" = null ]; then
+    echo "The configured provider did not match a visible Azure AI account in the Ballynonty subscription."
+  else
+    echo "A matching Azure AI account is visible in the Ballynonty subscription. Local key authentication disabled: $(jq -r '.local_auth_disabled // false' <<< "$match")."
+  fi
+}
+
 filename="alter-autogen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
 # Execute the checked-in diagnostic against the already installed app modules.
 # This lets provider checks pick up diagnostic changes independently of a release.
@@ -45,6 +67,9 @@ for attempt in $(seq 1 12); do
     if jq -e '.status == "PASS"' <<< "$result" >/dev/null; then
       echo "Verified EDTRIAGE AutoGen with a valid four-agent response."
       exit 0
+    fi
+    if jq -e '.provider_error.http_status == 401' <<< "$result" >/dev/null; then
+      inspect_provider_scope
     fi
     echo "::error::EDTRIAGE AutoGen probe $(jq -cr '{status,reason,provider_error}' <<< "$result")"
     exit 1
