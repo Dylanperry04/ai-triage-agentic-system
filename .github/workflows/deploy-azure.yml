@@ -661,7 +661,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t names < <(az functionapp list --resource-group "${AZURE_RESOURCE_GROUP}" --query "[?tags.application=='ALTER' && tags.component=='notifications'].name" --output tsv)
+          workers="$(az functionapp list --resource-group "${AZURE_RESOURCE_GROUP}" --query "[?tags.application=='ALTER' && tags.component=='notifications'].name" --output tsv)"
+          names=()
+          if [ -n "$workers" ]; then
+            mapfile -t names <<< "$workers"
+          fi
           if [ "${#names[@]}" -gt 1 ]; then
             echo "::error::More than one ALTER notification Function was found; refusing an ambiguous deployment."
             exit 1
@@ -670,18 +674,36 @@ jobs:
             echo "NOTIFICATION_FUNCTION_NAME=${names[0]}" >> "$GITHUB_ENV"
           else
             echo "NOTIFICATION_FUNCTION_NAME=" >> "$GITHUB_ENV"
+            sms_settings() {
+              az webapp config appsettings list \
+                --resource-group "${AZURE_RESOURCE_GROUP}" \
+                --name "${AZURE_WEBAPP_NAME}" \
+                --query "[?contains(['SMS_PUBLISH_ENABLED', 'SMS_ENABLED', 'SMS_ROLLOUT_POLICY_VERSION'], name)].{name:name,value:value}" \
+                --output json
+            }
+            current="$(sms_settings)"
+            policy_version="$(jq -r '.[] | select(.name == "SMS_ROLLOUT_POLICY_VERSION") | .value' <<< "$current")"
+            disabled_under_policy() {
+              jq -e --arg version "$1" 'from_entries |
+                ((.SMS_PUBLISH_ENABLED // "") | ascii_downcase) == "false" and
+                ((.SMS_ENABLED // "") | ascii_downcase) == "false" and
+                .SMS_ROLLOUT_POLICY_VERSION == $version' <<< "$2" >/dev/null
+            }
+            # A prior no-worker policy already disabled both paths. Rewriting
+            # it would restart App Service immediately before the ZIP upload.
+            if [[ "$policy_version" =~ ^[0-9]{8}T[0-9]{13}Z-no-worker-[0-9]+-[0-9]+$ ]] && disabled_under_policy "$policy_version" "$current"; then
+              echo "Notification Function is absent; the existing disabled SMS policy was verified."
+              exit 0
+            fi
             disabled_policy_version="$(date -u +%Y%m%dT%H%M%S)0000000Z-no-worker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             az webapp config appsettings set \
               --resource-group "${AZURE_RESOURCE_GROUP}" \
               --name "${AZURE_WEBAPP_NAME}" \
               --settings SMS_PUBLISH_ENABLED=false SMS_ENABLED=false "SMS_ROLLOUT_POLICY_VERSION=${disabled_policy_version}" \
               --output none
-            web_publish="$(az webapp config appsettings list --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" --query "[?name=='SMS_PUBLISH_ENABLED'].value | [0]" --output tsv)"
-            web_enabled="$(az webapp config appsettings list --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" --query "[?name=='SMS_ENABLED'].value | [0]" --output tsv)"
-            web_policy_version="$(az webapp config appsettings list --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" --query "[?name=='SMS_ROLLOUT_POLICY_VERSION'].value | [0]" --output tsv)"
-            test "${web_publish,,}" = false
-            test "${web_enabled,,}" = false
-            test "$web_policy_version" = "$disabled_policy_version"
+            current="$(sms_settings)"
+            disabled_under_policy "$disabled_policy_version" "$current"
+            echo "WEB_CONFIG_CHANGED=true" >> "$GITHUB_ENV"
             echo "::warning::Notification Function is absent; web SMS publication and submission were explicitly forced off and verified under policy $disabled_policy_version."
           fi
 
@@ -713,12 +735,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          az webapp config set \
-            --resource-group "${AZURE_RESOURCE_GROUP}" \
-            --name "${AZURE_WEBAPP_NAME}" \
-            --linux-fx-version "PYTHON|${PYTHON_VERSION}" \
-            --startup-file "bash startup-backend.sh" \
-            --output none
+          web_args=(--resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}")
+          config_changed="${WEB_CONFIG_CHANGED:-false}"
+          runtime="PYTHON|${PYTHON_VERSION}"
+          startup="bash startup-backend.sh"
+          current_config="$(az webapp config show "${web_args[@]}" --query '{runtime:linuxFxVersion,startup:appCommandLine}' --output json)"
+          if ! jq -e --arg runtime "$runtime" --arg startup "$startup" '.runtime == $runtime and .startup == $startup' <<< "$current_config" >/dev/null; then
+            az webapp config set "${web_args[@]}" --linux-fx-version "$runtime" --startup-file "$startup" --output none
+            config_changed=true
+          fi
           # Dependencies are built and verified on Linux above. Do not rebuild
           # them in Oryx or load the full training CSV on each app restart.
           runtime_settings=(SCM_DO_BUILD_DURING_DEPLOYMENT=false ENABLE_ORYX_BUILD=false WEBSITE_RUN_FROM_PACKAGE=0 PREWARM_UHL_CACHE_ON_STARTUP=false)
@@ -729,11 +754,22 @@ jobs:
           if [ "$RELEASE_CASE_COHORT" = demo_100 ]; then
             runtime_settings+=(UHL_CASE_COHORT=demo_100)
           fi
-          az webapp config appsettings set \
-            --resource-group "${AZURE_RESOURCE_GROUP}" \
-            --name "${AZURE_WEBAPP_NAME}" \
-            --settings "${runtime_settings[@]}" \
-            --output none
+          current_settings="$(az webapp config appsettings list "${web_args[@]}" \
+            --query "[?contains(['SCM_DO_BUILD_DURING_DEPLOYMENT', 'ENABLE_ORYX_BUILD', 'WEBSITE_RUN_FROM_PACKAGE', 'PREWARM_UHL_CACHE_ON_STARTUP', 'UHL_CASE_COHORT'], name)].{name:name,value:value}" --output json)"
+          pending_settings=()
+          for setting in "${runtime_settings[@]}"; do
+            if ! jq -e --arg name "${setting%%=*}" --arg value "${setting#*=}" 'any(.[]; .name == $name and .value == $value)' <<< "$current_settings" >/dev/null; then
+              pending_settings+=("$setting")
+            fi
+          done
+          if [ "${#pending_settings[@]}" -gt 0 ]; then
+            az webapp config appsettings set "${web_args[@]}" --settings "${pending_settings[@]}" --output none
+            config_changed=true
+          fi
+          if [ "$config_changed" = true ]; then
+            echo "Waiting briefly for the deployment container after App Service configuration changed."
+            sleep 20
+          fi
 
       - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v3
@@ -751,6 +787,32 @@ jobs:
             --name "${AZURE_WEBAPP_NAME}" \
             --settings "ALTER_BUILD_ID=${DEPLOY_SHA}" "UHL_CASE_COHORT=${RELEASE_CASE_COHORT}" \
             --output none
+
+      - name: Verify the installed EDTRIAGE evidence and frontend
+        if: ${{ env.AZURE_WEBAPP_NAME == 'EDTRIAGE' && env.ROLLBACK_REQUESTED == 'false' }}
+        id: installed-evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          scm_host="$(az webapp show --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" \
+            --query "enabledHostNames[?contains(@, '.scm.')] | [0]" --output tsv)"
+          test -n "$scm_host"
+          token="$(az account get-access-token --query accessToken --output tsv)"
+          downloaded="$(mktemp)"
+          trap 'rm -f "$downloaded"' EXIT
+          for packaged in deployment/artifacts/reports/serving_policy_evaluation.json deployment/frontend-react/dist/index.html deployment/frontend-react/dist/assets/ModelPerformance-*.js; do
+            test -f "$packaged"
+            path="${packaged#deployment/}"
+            printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
+              --fail --silent --show-error --retry 5 --retry-all-errors --retry-max-time 60 --max-time 20 \
+              --output "$downloaded" "https://${scm_host}/api/vfs/site/wwwroot/${path}"
+            if ! cmp -s -- "$packaged" "$downloaded"; then
+              echo "::error::Installed content differs from the package for $path."
+              exit 1
+            fi
+            echo "Verified installed $path."
+          done
+          echo "verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Verify matching web and Function build identities
         if: ${{ env.NOTIFICATION_SOURCE_PRESENT == 'true' && env.NOTIFICATION_FUNCTION_NAME != '' }}
@@ -797,10 +859,20 @@ jobs:
 
       - name: Post-deployment web and notification smoke test
         shell: bash
+        env:
+          INSTALLED_EVIDENCE_VERIFIED: ${{ steps.installed-evidence.outputs.verified }}
         run: |
           set -euo pipefail
           host="$(az webapp show --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" --query defaultHostName --output tsv)"
           test -n "$host"
+          if [ "$INSTALLED_EVIDENCE_VERIFIED" = true ] && [ -z "${NOTIFICATION_FUNCTION_NAME}" ]; then
+            headers="$(curl --silent --show-error --max-time 20 --dump-header - --output /dev/null "https://${host}/health")" || headers=""
+            if grep -Eq '^HTTP/[^ ]+ 401([[:space:]]|$)' <<< "$headers" && \
+                grep -iF "WWW-Authenticate: Bearer realm=\"${host}\"" <<< "$headers" | grep -q 'authorization_uri="https://login.windows.net/'; then
+              echo "::warning::Installed files verified. Microsoft Entra sign-in is required for application smoke tests."
+              exit 0
+            fi
+          fi
           if [ "${NOTIFICATION_SOURCE_PRESENT}" = true ]; then
             args=(
               --base-url "https://${host}"

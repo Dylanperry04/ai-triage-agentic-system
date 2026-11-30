@@ -72,7 +72,7 @@ def test_information_request_creates_durable_ed_nurse_notification(tmp_path):
             "case_status": "request_more_info",
             "review_status": "information_requested",
             "requested_fields": ["Repeat vital signs", "ECG"],
-            "request_timestamp": "2026-08-14T12:30:00Z",
+            "request_timestamp": utc_iso(utc_now() - timedelta(minutes=1)),
             "requesting_role": "ed_doctor",
             "notification_target_role": "ed_nurse",
         },

@@ -132,7 +132,7 @@ def test_workflow_reconciliation_creates_one_escalation_and_deactivates_when_clo
     state = {
         "case_uid": "case-1",
         "escalation_status": "requested",
-        "escalation_requested_at": "2026-08-13T10:00:00+00:00",
+        "escalation_requested_at": utc_iso(utc_now() - timedelta(minutes=1)),
         "escalation_target_role": "ed_doctor",
     }
     first = sync_workflow_state(state, settings=settings, repository=repository, publish=False)
@@ -698,7 +698,7 @@ def test_information_request_sms_contains_exact_requested_fields(tmp_path):
         "review_status": "information_requested",
         "requested_fields": requested,
         "requesting_role": "ed_doctor",
-        "request_timestamp": "2026-08-18T17:30:00+00:00",
+        "request_timestamp": utc_iso(utc_now() - timedelta(minutes=1)),
     }
 
     result = sync_workflow_state(

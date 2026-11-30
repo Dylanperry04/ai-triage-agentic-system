@@ -14,6 +14,45 @@ const Metric = ({ label, value, hint }) => (
   </div>
 );
 
+function TriageRatesByAge({ breakdown }) {
+  const rows = [...breakdown.bands, { age_band: "Overall (16+)", ...breakdown.overall }];
+  const numericCell = { textAlign: "right", padding: "7px 10px", fontVariantNumeric: "tabular-nums" };
+  return (
+    <section aria-labelledby="triage-rates-by-age" style={{ marginTop: 16 }}>
+      <h4 id="triage-rates-by-age" style={{ margin: "0 0 5px" }}>Undertriage and overtriage by age</h4>
+      <p style={{ margin: "0 0 8px", fontSize: 12, color: T.slate }}>
+        Synthetic test replay · estimated reference labels · ML + vital safeguard
+      </p>
+      <div style={{ overflowX: "auto" }}>
+        <table aria-labelledby="triage-rates-by-age" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead>
+            <tr style={{ background: T.canvas }}>
+              <th scope="col" style={{ textAlign: "left", padding: "7px 10px" }}>Age group</th>
+              <th scope="col" style={numericCell}>Cases evaluated</th>
+              <th scope="col" style={numericCell}>Undertriage</th>
+              <th scope="col" style={numericCell}>Overtriage</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ age_band, evaluated_cases, undertriage_rate, overtriage_rate }, index) => (
+              <tr key={age_band} style={{ borderTop: `1px solid ${T.borderSoft}`, fontWeight: index === rows.length - 1 ? 700 : 400 }}>
+                <th scope="row" style={{ textAlign: "left", padding: "7px 10px", fontWeight: "inherit" }}>{age_band}</th>
+                <td style={numericCell}>{evaluated_cases.toLocaleString("en-IE")}</td>
+                <td style={numericCell}>{pct(undertriage_rate)}</td>
+                <td style={numericCell}>{pct(overtriage_rate)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p style={{ margin: "8px 0 0", fontSize: 12, color: T.slate }}>
+        Rates show the share of cases assigned a less urgent (undertriage) or more urgent (overtriage) category than the estimated reference.
+        {" "}{breakdown.under_16_excluded.toLocaleString("en-IE")} cases under 16 are excluded from this table.
+      </p>
+    </section>
+  );
+}
+
 export default function ModelPerformance() {
   const [perf, setPerf] = useState(null);
   const [err, setErr] = useState(null);
@@ -77,6 +116,9 @@ export default function ModelPerformance() {
               const m = a.serving_policy_replay.by_presenting_complaint.all[key];
               return <tr key={key}><td>{label}</td><td>{pct(m.classification_accuracy)}</td><td>{pct(m.undertriage_rate)}</td><td>{pct(m.overtriage_rate)}</td></tr>;
             })}</tbody></table>
+          {a.serving_policy_replay.by_age?.output === "ml_safety_category" && (
+            <TriageRatesByAge breakdown={a.serving_policy_replay.by_age} />
+          )}
           <p style={{ fontSize: 12 }}>These are comparisons against estimated synthetic labels. Hospital nurse references and temporal validation remain outstanding.</p>
         </> : <p>Current-policy replay unavailable: {a.serving_policy_replay_status || "not supplied"}. Historical results below must not be attributed to the running policy.</p>}
       </Card>

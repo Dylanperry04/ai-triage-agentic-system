@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-10-31T01:47:10.112776+00:00",
+  "generated_at_utc": "2026-11-30T19:15:22.927023+00:00",
   "scope": "Post-hoc replay of previously accessed synthetic TEST rows; estimated labels; not independent clinical validation",
   "model_sha256": "7dddf3cc673f5598d73d7e6d56546cad49639edcae77b44b17b677f0b0d1395b",
   "dataset_sha256": "f3a6b4b8c7ee081fc02c924978ee1c5ecb5d7ebffbd32a2058d10cbd1bf1cd5c",
@@ -13,13 +13,13 @@
       "threshold": 0.25,
       "description": "Modal class; choose the most urgent higher class with individual probability >= 0.25"
     },
-    "input_processing_sha256": "a420483fbc94a79ed33cd81cb891bfacffa948871c288466c1a3326395bc2437",
-    "serving_sha256": "aedf4a04f0152eb422a13d9bdf373806cf317d369ac6805bb8aefae10e93d75b",
+    "input_processing_sha256": "474a49a1bb516a80f7e4adde9416f28207efbe9966554fe562fde1fc262dc6fd",
+    "serving_sha256": "7b8e1dfb56efeb96f76ebdaeead21b238a8f2bb16d0134d4add9373cd0dbad06",
     "safety_sha256": "503011cf866cec0b896e1cecc1fd5187e0276367f99c37272ba8b9665656e30d",
-    "mts_execution_sha256": "f85897be493e0fa055ee4dbda23bd8098c77bb2f2098dff27dbb593e3799ff2a",
-    "hybrid_sha256": "f6ea696968e6e7791ccc844989ef14aa92192e425cc4063b41a798c83d073013",
-    "system_policy_sha256": "8dd7f7acaf2ffd5a0e9a8832c8fb340439d6d6a065fc88e1134468b5ca1a8d3c",
-    "application_revision": "01f488e6b1d7f2d39ae29f84867e847d23f2bc66fd5c7f77f6d5b6740cdd2f30"
+    "mts_execution_sha256": "598462257351f0b1de604e101aaeaa88ecd55b0829171bd6482fa35307631eb6",
+    "hybrid_sha256": "d82bf00e51359d27c695be0e15c8d5c9ad0e9a8948d810cc83d74eeea35a25df",
+    "system_policy_sha256": "16192520284dc856244c7e39b3df303faf4bbb258243b24aeb8fa7e1fcde114e",
+    "application_revision": "3741ff757ba6882c8da1c6cfcf0d0677ca0cea7da3af4486039d887ebc4a9ca6"
   },
   "evaluated_rows": 116576,
   "fitted_serving_domain_verified": true,
@@ -28,6 +28,51 @@
   "policy_difference_before_safety": 73517,
   "vital_safety_escalations": 14361,
   "prediction_sha256": "9829d0a85f0cc62b516c27214bdf02a611a3b546b32b4bd626212a894ee37b08",
+  "by_age": {
+    "output": "ml_safety_category",
+    "under_16_excluded": 27451,
+    "overall": {
+      "evaluated_cases": 89125,
+      "undertriaged": 19919,
+      "overtriaged": 32235,
+      "undertriage_rate": 0.22349509116409538,
+      "overtriage_rate": 0.36168302945301545
+    },
+    "bands": [
+      {
+        "age_band": "16\u201339",
+        "evaluated_cases": 32923,
+        "undertriaged": 7333,
+        "overtriaged": 11635,
+        "undertriage_rate": 0.22273182881268414,
+        "overtriage_rate": 0.35340035841205236
+      },
+      {
+        "age_band": "40\u201364",
+        "evaluated_cases": 30197,
+        "undertriaged": 6880,
+        "overtriaged": 10634,
+        "undertriage_rate": 0.22783720237109648,
+        "overtriage_rate": 0.3521541875020697
+      },
+      {
+        "age_band": "65\u201374",
+        "evaluated_cases": 12043,
+        "undertriaged": 2757,
+        "overtriaged": 4501,
+        "undertriage_rate": 0.22892966868720419,
+        "overtriage_rate": 0.3737440837000747
+      },
+      {
+        "age_band": "75+",
+        "evaluated_cases": 13962,
+        "undertriaged": 2949,
+        "overtriaged": 5465,
+        "undertriage_rate": 0.21121615814353245,
+        "overtriage_rate": 0.391419567397221
+      }
+    ]
+  },
   "by_presenting_complaint": {
     "all": {
       "ml_category": {

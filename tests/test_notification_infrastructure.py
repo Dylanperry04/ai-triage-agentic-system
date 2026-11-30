@@ -109,8 +109,6 @@ def test_single_authoritative_app_service_workflow_targets_both_apps():
     assert '${target_id,,}" != "${expected_id,,}' in deploy
     assert '/subscriptions/${EXPECTED_SUBSCRIPTION_ID}/resourcegroups/' in deploy
     assert config["env"]["PYTHON_VERSION"] == "3.11"
-    assert '--linux-fx-version "PYTHON|${PYTHON_VERSION}"' in deploy
-    assert '--startup-file "bash startup-backend.sh"' in deploy
     assert "PREWARM_UHL_CACHE_ON_STARTUP=false" in deploy
     steps = job["steps"]
     configure, upload, activate = (
@@ -119,6 +117,9 @@ def test_single_authoritative_app_service_workflow_targets_both_apps():
                      "Stamp the web build identity")
     )
     assert configure < upload < activate
+    assert 'runtime="PYTHON|${PYTHON_VERSION}"' in steps[configure]["run"]
+    assert 'startup="bash startup-backend.sh"' in steps[configure]["run"]
+    assert '--linux-fx-version "$runtime" --startup-file "$startup"' in steps[configure]["run"]
     assert "runtime_settings+=(UHL_CASE_COHORT=demo_100)" in steps[configure]["run"]
     assert '"UHL_CASE_COHORT=${RELEASE_CASE_COHORT}"' not in steps[configure]["run"]
     assert '"UHL_CASE_COHORT=${RELEASE_CASE_COHORT}"' in steps[activate]["run"]

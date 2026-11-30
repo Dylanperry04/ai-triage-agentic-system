@@ -10,6 +10,44 @@ from datetime import datetime, timezone
 import numpy as np
 
 
+ADULT_AGE_BANDS = (
+    ("16–39", 16, 40),
+    ("40–64", 40, 65),
+    ("65–74", 65, 75),
+    ("75+", 75, np.inf),
+)
+
+
+def adult_age_breakdown(ages, pairs):
+    """Partition the existing replay pairs without changing the predictions."""
+    from app.analytics.mts_evaluation import _category_metrics
+
+    ages = np.asarray(ages)
+    if ages.shape != (len(pairs),) or not np.isfinite(ages).all():
+        raise ValueError("Each replay pair must have one finite age")
+
+    output = "ml_safety_category"
+
+    def summary(mask):
+        selected = [pairs[index] for index in np.flatnonzero(mask)]
+        metrics = _category_metrics(selected, output)
+        return {key: metrics[key] for key in (
+            "evaluated_cases", "undertriaged", "overtriaged",
+            "undertriage_rate", "overtriage_rate",
+        )}
+
+    adult = ages >= ADULT_AGE_BANDS[0][1]
+    return {
+        "output": output,
+        "under_16_excluded": int(np.count_nonzero(~adult)),
+        "overall": summary(adult),
+        "bands": [
+            {"age_band": label, **summary((ages >= lower) & (ages < upper))}
+            for label, lower, upper in ADULT_AGE_BANDS
+        ],
+    }
+
+
 def replay(output: Path):
     from app.config import settings
     from app.agents.ml_prediction_agent import _select_uhl_serving_acuity, _apply_artifact_decision_rule
@@ -17,22 +55,20 @@ def replay(output: Path):
     from app.rules.mts_catalog import propose_flowchart, CHARTS
     from app.rules.acuity_override import apply_acuity_override
     from app.analytics.mts_evaluation import _category_metrics
+    from app.ml.trusted_artifact import load_verified_model
     from ml_training.uhl_synthetic.dataset import load_uhl_dataset
     from ml_training.uhl_synthetic.serving import validate_uhl_serving_bundle, resolve_uhl_presenting_complaint
-    import joblib
     root = Path(__file__).resolve().parents[1]
     provenance = json.loads((root / 'artifacts/reports/single_seed/uhl_synthetic_training_provenance.json').read_text())
     data_path, model_path = settings.uhl_data_path, settings.uhl_model_path
     data_hash = hashlib.sha256(data_path.read_bytes()).hexdigest()
-    model_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
     if data_hash != provenance['dataset_sha256'] or data_hash != settings.expected_dataset_sha256:
         raise ValueError('Dataset differs from the frozen training source')
-    if model_hash != settings.expected_model_sha256:
-        raise ValueError('Model differs from the trusted pinned artifact; not loading pickle')
+    model_hash = settings.expected_model_sha256
+    bundle = load_verified_model(model_path, model_hash)
     data = load_uhl_dataset(data_path, seed=provenance['split_seed'])
     if data.metadata['split_assignment_sha256'] != provenance['split_assignment_sha256']:
         raise ValueError('Split differs from the historical split; refusing a new random evaluation')
-    bundle = joblib.load(model_path)
     validate_uhl_serving_bundle(bundle, require_deployable=True)
     model = bundle['model']
     X = data.X.loc[data.split == 'TEST'].copy()
@@ -70,6 +106,7 @@ def replay(output: Path):
         'policy_difference_before_safety': int(np.count_nonzero(ml != historical)),
         'vital_safety_escalations': int(np.count_nonzero(final < ml)),
         'prediction_sha256': hashlib.sha256(np.column_stack([ml, final]).astype('<i8').tobytes()).hexdigest(),
+        'by_age': adult_age_breakdown(X['age'].to_numpy(), pairs),
         'by_presenting_complaint': {group: {field: _category_metrics(pairs if group == 'all' else [p for p in pairs if p['group'] == group], field)
             for field in ('ml_category', 'ml_safety_category', 'historical_category')}
             for group in ('all', 'chest_pain', 'abdominal_pain', 'trauma', 'respiratory_symptoms', 'unmapped_or_ambiguous')},
