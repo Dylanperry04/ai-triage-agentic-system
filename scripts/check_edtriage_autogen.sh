@@ -21,7 +21,10 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 
 filename="alter-autogen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
-command="env PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages python -B -m scripts.verify_decision_explanation --output /home/LogFiles/${filename}"
+# Execute the checked-in diagnostic against the already installed app modules.
+# This lets provider checks pick up diagnostic changes independently of a release.
+probe_source="$(gzip -nc scripts/verify_decision_explanation.py | base64 -w0)"
+command="env PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages python -B -c 'import base64,gzip; exec(gzip.decompress(base64.b64decode(\"${probe_source}\")))' --output /home/LogFiles/${filename}"
 for attempt in 1 2 3 4; do
   if output="$(az webapp exec "${web_args[@]}" --mode execute --working-directory /home/site/wwwroot --command "$command" --output none 2>&1)"; then
     break
@@ -43,7 +46,7 @@ for attempt in $(seq 1 12); do
       echo "Verified EDTRIAGE AutoGen with a valid four-agent response."
       exit 0
     fi
-    echo "::error::EDTRIAGE AutoGen probe $(jq -cr '{status,reason}' <<< "$result")"
+    echo "::error::EDTRIAGE AutoGen probe $(jq -cr '{status,reason,provider_error}' <<< "$result")"
     exit 1
   fi
   sleep 5
