@@ -65,6 +65,8 @@ import re as _re_module
 
 from pathlib import Path
 from typing import Any, Optional
+import json
+import logging
 
 from app.agents.autogen_team import (
     _safe_close_model_client,
@@ -76,6 +78,8 @@ from app.agents.autogen_team import (
 )
 from app.rules.llm_safety_filter import check_forbidden_phrases
 from app.agents.llm_explanation_agent import EXPLANATION_DEADLINE_SECONDS, _redact_evidence_for_prompt
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_CATEGORY_REASONING_REQUEST = (
@@ -805,3 +809,70 @@ async def run_case_uid_team_explanation(
         }
     finally:
         await _safe_close_model_client(model_client)
+
+
+async def run_recorded_decision_team(facts) -> dict[str, Any]:
+    """Use AutoGen to select the relevant claims from a saved decision trace."""
+    from app.security.identity import cloud_llm_egress_allowed
+
+    if not cloud_llm_egress_allowed():
+        return {"status": "DISABLED", "reason": "cloud_egress_blocked"}
+
+    model_client = None
+    try:
+        config = load_azure_config()
+        if config is None:
+            return {"status": "NOT_CONFIGURED", "reason": "azure_openai_settings_missing"}
+
+        from autogen_agentchat.agents import AssistantAgent
+        from autogen_agentchat.teams import RoundRobinGroupChat
+
+        model_client = build_model_client(config)
+        roles = (
+            ("IntakeAgent", "Identify the recorded recommendation and the reason for the model selection."),
+            ("ValidationAgent", "Check which facts are supported and identify any relevant incomplete checklist."),
+            ("SafetyReviewAgent", "Identify which safeguard or MTS finding changed urgency and keep those facts."),
+            ("ExplanationAgent", "Choose the facts for one short paragraph about why the saved recommendation was shown. "
+             "Include every required fact. Include optional facts only if they add useful context. "
+             'Return only a JSON object of the form {"fact_ids":["id"]}, using the supplied IDs.'),
+        )
+        team = RoundRobinGroupChat([
+            AssistantAgent(name, model_client, system_message=(
+                "Review the supplied decision facts only. Do not invent findings or assign acuity. "
+                "Identify relevant facts by ID. " + instruction
+            )) for name, instruction in roles
+        ], max_turns=len(roles))
+        task = json.dumps({key: {"text": fact.text, "required": fact.required} for key, fact in facts.items()})
+        result = await asyncio.wait_for(team.run(task=task), timeout=EXPLANATION_DEADLINE_SECONDS)
+    except (AutoGenDependencyError, ModuleNotFoundError):
+        logger.warning("AutoGen runtime unavailable for saved decision explanations")
+        return {"status": "NOT_CONFIGURED", "reason": "autogen_runtime_missing"}
+    except TimeoutError:
+        logger.warning("AutoGen deadline exceeded for saved decision explanation")
+        return {"status": "ERROR", "reason": "provider_timeout"}
+    except Exception as exc:
+        provider_status = getattr(exc, "status_code", None)
+        reason = {
+            401: "provider_authentication_failed", 403: "provider_access_denied",
+            404: "provider_deployment_unavailable", 429: "provider_rate_limited",
+        }.get(provider_status, "provider_request_failed")
+        logger.warning("AutoGen saved decision explanation failed (%s, HTTP %s)", reason, provider_status)
+        return {"status": "ERROR", "reason": reason}
+    finally:
+        if model_client is not None:
+            await _safe_close_model_client(model_client)
+
+    reply = result.messages[-1] if result.messages else None
+    content = getattr(reply, "content", None)
+    if getattr(reply, "source", None) == "ExplanationAgent" and isinstance(content, str) and len(content) <= 1024:
+        content = content.strip()
+        if content.startswith("```json\n") and content.endswith("```"):
+            content = content[len("```json\n"):-3]
+        try:
+            selection = json.loads(content)
+        except ValueError:
+            selection = None
+        if isinstance(selection, dict) and set(selection) == {"fact_ids"} and isinstance(selection["fact_ids"], list):
+            return {"status": "PASS", "fact_ids": selection["fact_ids"]}
+    logger.warning("AutoGen returned an invalid fact selection for a saved decision explanation")
+    return {"status": "SAFETY_FAIL", "reason": "unverified_fact_selection"}

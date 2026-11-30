@@ -366,7 +366,14 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
   );
 }
 
-/* Explain the exact displayed run. Older responses may contain generated text. */
+const savedExplanationFallback = {
+  NOT_CONFIGURED: "Saved assessment · AutoGen is not configured",
+  DISABLED: "Saved assessment · AutoGen is disabled",
+  ERROR: "Saved assessment · AutoGen is temporarily unavailable",
+  SAFETY_FAIL: "Saved assessment · AutoGen's response could not be verified",
+};
+
+/* Explain the exact displayed run. */
 export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toast }) {
   const [state, setState] = useState("idle");   // idle | loading | done | error
   const [result, setResult] = useState(null);
@@ -385,7 +392,7 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toas
   const run = () => {
     if (state === "loading") return;
     const version = ++requestVersion.current;
-    setState("loading"); setErr(null);
+    setState("loading"); setErr(null); setResult(null);
     api.multiagentExplainCase(caseUid, undefined, assessmentKey)
       .then((r) => {
         if (requestVersion.current !== version) return;
@@ -410,7 +417,10 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toas
 
   const notConfigured = result && result.status === "NOT_CONFIGURED";
   const passed = result && result.status === "PASS";
-  const recordedEvidence = result?.explanation_source === "recorded_evidence";
+  const explanationSource = result?.explanation_source === "recorded_evidence"
+    ? savedExplanationFallback[result.generation_status] || "Based on the saved assessment"
+    : result?.explanation_source === "autogen_verified_evidence" ? "AutoGen · saved assessment"
+    : "AutoGen explanation";
 
   return (
     <Card style={{ marginTop: 12, padding: 12 }}>
@@ -443,13 +453,9 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, canExplain, toas
       )}
 
       {passed && <>
-        <p style={{ fontSize: 12, color: T.slate }}>{recordedEvidence ? "Based on the saved assessment" : "Generated explanation · review against the recorded findings"}</p>
-        <div style={{ fontSize: 13, color: T.ink, lineHeight: 1.6, background: T.green50, border: "1px solid #CBEADF", borderRadius: 9, padding: "11px 13px" }}>{result.final_explanation}</div>
-        {recordedEvidence && result.evidence_links?.length > 0 && <details style={{ marginTop: 8, fontSize: 12 }}>
-          <summary>Evidence references</summary>
-          <ul>{result.evidence_links.map(({ claim, path }) => <li key={`${claim}:${path}`}>{claim} <code style={{ overflowWrap: "anywhere" }}>{path}</code></li>)}</ul>
-        </details>}
-        <Btn kind="ghost" style={{ width: "100%", marginTop: 10, fontSize: 12 }} onClick={() => { setState("idle"); setResult(null); }}>Run again</Btn>
+        <p style={{ fontSize: 12, color: T.slate }}>{explanationSource}</p>
+        <p style={{ margin: 0, fontSize: 13, color: T.ink, lineHeight: 1.6, background: T.green50, border: "1px solid #CBEADF", borderRadius: 9, padding: "11px 13px" }}>{result.final_explanation}</p>
+        <Btn kind="ghost" style={{ width: "100%", marginTop: 10, fontSize: 12 }} onClick={run}>Run again</Btn>
       </>}
 
       {result && result.status === "SAFETY_FAIL" && (

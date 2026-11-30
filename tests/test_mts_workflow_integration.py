@@ -270,13 +270,14 @@ def test_recorded_contributions_agree_across_outputs(
     assert run["explanation_evidence"]["category_reasoning"]["rules_summary"]["contribution"] == pathway
 
 
-def test_pinned_explanation_uses_saved_evidence_without_generation(client, monkeypatch):
+def test_pinned_explanation_uses_saved_evidence_when_generation_is_disabled(client, monkeypatch):
     from app.storage.mts_repository import read_records
 
     async def unexpected_cloud_call(*args, **kwargs):
         pytest.fail("Rendering a recorded decision must never invoke AutoGen")
 
     monkeypatch.setattr("app.agents.autogen_multi_agent_team.run_case_uid_team_explanation", unexpected_cloud_call)
+    monkeypatch.setattr("app.agents.autogen_multi_agent_team.run_recorded_decision_team", unexpected_cloud_call)
     monkeypatch.setenv("ALTER_DISABLE_MULTIAGENT_EXPLANATION", "true")
     case = uid()
     body = checklist(client, case)
@@ -292,11 +293,13 @@ def test_pinned_explanation_uses_saved_evidence_without_generation(client, monke
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["explanation_source"] == "recorded_evidence"
-    assert "Acuity 1 (shock)" in result["final_explanation"]
+    assert result["generation_status"] == "DISABLED"
+    assert "established Acuity 1 after recording shock" in result["final_explanation"]
     assert "Invented unsupported symptom" not in result["final_explanation"]
-    assert "no available model estimate" in result["final_explanation"]
+    assert "No model estimate was available" in result["final_explanation"]
     record = next(r for r in read_records("mts_explanation") if r["record_id"] == result["explanation_id"])
     assert record["workflow_run_id"] == run
+    assert record["generation_status"] == "DISABLED"
     assert record["explanation"] == result["final_explanation"]
     assert record["evidence_links"] == result["evidence_links"]
     assert any(link["claim"] == "mts_finding" for link in result["evidence_links"])

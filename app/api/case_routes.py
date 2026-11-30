@@ -12,7 +12,7 @@ Routes:
   GET  /cases/{case_uid}               (one case, RBAC: view_case)
   POST /cases/{case_uid}/assessments   (run ML+rules workflow, RBAC: run_assessment)
   POST /cases/{case_uid}/explanations  (LLM explanation, RBAC: ask_chatbot)
-  POST /cases/{case_uid}/multiagent-explanations (AutoGen explanation, RBAC: ask_chatbot)
+  POST /cases/{case_uid}/multiagent-explanations (AutoGen explanation, RBAC: explain_case_acuity)
   POST /cases/{case_uid}/reviews       (clinician review, RBAC: submit_review)
   POST /cases/{case_uid}/followups     (rerun/compare, RBAC: run_assessment)
   POST /cases/{case_uid}/followups/explanations (LLM explanation of reassessment)
@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import uuid
@@ -657,6 +658,10 @@ def sweep_overdue_vitals_once(*, limit: int = 50000) -> Dict[str, Any]:
         return _sweep_overdue_vitals_once_locked(limit=limit)
 
 
+def _multiagent_acuity_explanation_disabled() -> bool:
+    return os.environ.get("ALTER_DISABLE_MULTIAGENT_EXPLANATION", "").strip().lower() == "true"
+
+
 def _require_multiagent_acuity_explanation_enabled(ctx: AuthContext) -> None:
     """Gate for the clinician-facing MULTI-AGENT case-acuity explanation.
 
@@ -673,9 +678,7 @@ def _require_multiagent_acuity_explanation_enabled(ctx: AuthContext) -> None:
     not configured the runner itself returns a clean NOT_CONFIGURED result, so
     no extra gate is needed for that case.
     """
-    import os
-
-    if os.environ.get("ALTER_DISABLE_MULTIAGENT_EXPLANATION", "").lower() == "true":
+    if _multiagent_acuity_explanation_disabled():
         raise HTTPException(
             status_code=403,
             detail=(
@@ -1223,8 +1226,8 @@ async def multiagent_explain_case(
     ctx: AuthContext = Depends(requires(authz.PERM_EXPLAIN_CASE_ACUITY, "multiagent_explain_case")),
 ):
     screened_question = (body.question or "").strip() or None
-    use_recorded_evidence = bool(body.workflow_run_id and not screened_question)
-    if not use_recorded_evidence:
+    explain_saved_decision = bool(body.workflow_run_id and not screened_question)
+    if not explain_saved_decision:
         _require_multiagent_acuity_explanation_enabled(ctx)
     rc = _resolve_or_404(case_uid)
     from app.api import safe_dto
@@ -1268,11 +1271,17 @@ async def multiagent_explain_case(
             raise HTTPException(status_code=413, detail="question too long")
         raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
 
-    if use_recorded_evidence:
+    if explain_saved_decision:
+        from app.agents.recorded_explanation import recorded_decision_facts
+        from app.agents.autogen_multi_agent_team import run_recorded_decision_team
+
         try:
-            out = safe_dto.safe_recorded_explanation_response(rc.case_uid, rc.source_dataset, evidence)
-        except (TypeError, ValueError, AttributeError) as exc:
+            facts = recorded_decision_facts(gate.minimised_evidence or {})
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise HTTPException(status_code=409, detail="Saved decision evidence is inconsistent or incomplete.") from exc
+        generation = ({"status": "DISABLED", "reason": "operator_disabled"} if _multiagent_acuity_explanation_disabled()
+                      else await run_recorded_decision_team(facts))
+        out = safe_dto.safe_recorded_explanation_response(rc.case_uid, rc.source_dataset, facts, generation)
     else:
         from app.agents.autogen_multi_agent_team import run_case_uid_team_explanation
         team_result = await run_case_uid_team_explanation(

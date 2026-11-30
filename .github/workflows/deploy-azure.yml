@@ -19,6 +19,10 @@ on:
         description: "Tag or commit SHA to (re)deploy. Leave blank for a normal deploy of the current branch; set it to a previous release-* tag (or any commit SHA) to ROLL BACK to that exact version."
         required: false
         default: ""
+      verify_autogen:
+        description: "Check AutoGen using software-test evidence in EDTRIAGE"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # needed to push the release-* rollback tag after a successful prod deploy
@@ -800,7 +804,7 @@ jobs:
           token="$(az account get-access-token --query accessToken --output tsv)"
           downloaded="$(mktemp)"
           trap 'rm -f "$downloaded"' EXIT
-          for packaged in deployment/artifacts/reports/serving_policy_evaluation.json deployment/frontend-react/dist/index.html deployment/frontend-react/dist/assets/ModelPerformance-*.js; do
+          for packaged in deployment/artifacts/reports/serving_policy_evaluation.json deployment/app/api/case_routes.py deployment/frontend-react/dist/index.html deployment/frontend-react/dist/assets/index-*.js deployment/frontend-react/dist/assets/ModelPerformance-*.js; do
             test -f "$packaged"
             path="${packaged#deployment/}"
             printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
@@ -813,6 +817,45 @@ jobs:
             echo "Verified installed $path."
           done
           echo "verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check the EDTRIAGE AutoGen provider
+        if: ${{ inputs.verify_autogen && steps.installed-evidence.outputs.verified == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          web_args=(--resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}")
+          present="$(az webapp config appsettings list "${web_args[@]}" \
+            --query "[?starts_with(name, 'AZURE_OPENAI_') && value != ''].name" --output tsv)"
+          missing=()
+          for name in AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_KEY AZURE_OPENAI_DEPLOYMENT AZURE_OPENAI_API_VERSION; do
+            if ! grep -Fxq "$name" <<< "$present"; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning::Missing EDTRIAGE AutoGen app settings: ${missing[*]}"
+            exit 0
+          fi
+          filename="alter-autogen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          if ! az webapp exec "${web_args[@]}" --mode execute --working-directory /home/site/wwwroot \
+            --command "env PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages python -B -m scripts.verify_decision_explanation --output /home/LogFiles/${filename}" --output none; then
+            echo "::warning::Azure could not start the AutoGen probe in the app container. Required setting names are present."
+            exit 0
+          fi
+          scm_host="$(az webapp show "${web_args[@]}" --query "enabledHostNames[?contains(@, '.scm.')] | [0]" --output tsv)"
+          test -n "$scm_host"
+          token="$(az account get-access-token --query accessToken --output tsv)"
+          for attempt in $(seq 1 12); do
+            if result="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
+              --fail --silent --max-time 7 "https://${scm_host}/api/vfs/LogFiles/${filename}")"; then
+              if jq -e '.status == "PASS"' <<< "$result" >/dev/null; then
+                echo "Verified EDTRIAGE AutoGen with a valid four-agent response."
+              else
+                echo "::warning::EDTRIAGE AutoGen probe $(jq -cr '{status,reason}' <<< "$result")"
+              fi
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::EDTRIAGE AutoGen probe produced no readable status."
 
       - name: Verify matching web and Function build identities
         if: ${{ env.NOTIFICATION_SOURCE_PRESENT == 'true' && env.NOTIFICATION_FUNCTION_NAME != '' }}

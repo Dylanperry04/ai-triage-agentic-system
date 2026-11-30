@@ -18,6 +18,7 @@ def prepare(monkeypatch, tmp_path, rows):
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     monkeypatch.delenv("PATIENT_DATA_MODE", raising=False)
     monkeypatch.delenv("LOCAL_CREDENTIALED_RESEARCH", raising=False)
+    monkeypatch.delenv("ALTER_DISABLE_MULTIAGENT_EXPLANATION", raising=False)
     monkeypatch.setattr(case_routes, "_require_multiagent_acuity_explanation_enabled", lambda _: None)
     monkeypatch.setattr(case_routes, "_resolve_or_404", lambda _: SimpleNamespace(
         case_uid="case-a", source_dataset="test-source", case={
@@ -42,22 +43,28 @@ def test_recorded_evidence_is_used_even_when_current_case_would_differ(monkeypat
         return {"status": "PASS", "final_explanation": "The recorded acuity was 3. Clinician review is required."}
 
     monkeypatch.setattr("app.agents.autogen_multi_agent_team.run_case_uid_team_explanation", explain)
+
+    async def explain_recorded(facts):
+        seen.append(facts)
+        return {"status": "PASS", "fact_ids": ["advisory"]}
+
+    monkeypatch.setattr("app.agents.autogen_multi_agent_team.run_recorded_decision_team", explain_recorded)
     result = asyncio.run(case_routes.multiagent_explain_case("case-a",
         case_routes.ExplanationRequest(workflow_run_id="old-run", question=question), AuthContext()))
     if question:
         assert seen == [evidence]
         assert result["explanation_source"] == "model_generated_review_required"
     else:
-        assert seen == []
-        assert result["explanation_source"] == "recorded_evidence"
+        assert list(seen[0]) == ["advisory"]
+        assert result["explanation_source"] == "autogen_verified_evidence"
+        assert result["multiagent"] is True
         assert "Acuity 3" in result["final_explanation"]
-        assert "has no model availability status" in result["final_explanation"]
         assert all(link["claim"] != "model_estimate" for link in result["evidence_links"])
     assert result["workflow_run_id"] == "old-run"
 
 
 def test_recorded_explanation_refuses_a_conflicting_model_selection():
-    from app.agents.recorded_explanation import explain_recorded_decision
+    from app.agents.recorded_explanation import recorded_decision_facts
 
     evidence = {
         "final_acuity_assessment": {"final_acuity": 2},
@@ -65,7 +72,109 @@ def test_recorded_explanation_refuses_a_conflicting_model_selection():
         "discriminator_evidence": {"model_policy": {"ml_acuity": 4}},
     }
     with pytest.raises(ValueError, match="selection policy disagrees"):
-        explain_recorded_decision(evidence)
+        recorded_decision_facts(evidence)
+
+
+def test_explanation_attributes_the_threshold_and_both_urgency_changes_to_their_sources():
+    from app.agents.recorded_explanation import recorded_decision_facts, render_recorded_explanation
+
+    evidence = {
+        "final_acuity_assessment": {"final_acuity": 1},
+        "ml_research_estimate": {"available": True, "predicted_mimic_acuity": 3,
+                                 "mimic_acuity_probabilities": {"3": .28, "4": .58}},
+        "discriminator_evidence": {
+            "model_policy": {"ml_acuity": 3, "modal_acuity": 4, "type": "modal_with_urgent_class_threshold",
+                             "threshold": .25, "changed_prediction": True},
+            "override_applied": True, "safety_floor_acuity": 2,
+            "decisive": [{"status": "matched", "priority": 2, "field": "o2sat", "observed_value": 87.1, "unit": "%"}],
+            "pathway": {"kind": "structured_mts", "advisory_before": 2, "advisory_after": 1, "affects_displayed_acuity": True},
+        },
+        "mts_assessment": {"escalation_applied": True, "candidate_priority": 1, "assessment_complete": False,
+                           "status": "incomplete_earlier_ordered_observations", "executed_rules": [
+                               {"id": "airway_compromise", "priority": 1, "outcome": "unknown"},
+                               {"id": "shock", "priority": 1, "outcome": "matched"},
+                           ]},
+    }
+    facts = recorded_decision_facts(evidence)
+    text, links = render_recorded_explanation(facts, ["mts_escalation", "model", "vital_safeguard", "checklist"])
+    assert "Acuity 4 was the model's most likely category" in text
+    assert "selected Acuity 3 because its probability (28.0%) met the 25% urgency threshold" in text
+    assert "raised the recommendation to Acuity 2 after the recorded checks matched for oxygen saturation 87.1%" in text
+    assert "raised the recommendation to Acuity 1 after recording shock" in text
+    assert "airway compromise" not in text
+    assert "checklist was incomplete" in text
+    assert text.count("Acuity 1") == 1
+    assert {"claim": "mts_finding", "path": "/mts_assessment/executed_rules/1"} in links
+
+
+@pytest.mark.parametrize("selection", [None, [], ["model", "unknown"], ["model", "model"]])
+def test_invalid_team_selection_returns_only_saved_facts(selection):
+    from app.agents.recorded_explanation import recorded_decision_facts
+    from app.api.safe_dto import safe_recorded_explanation_response
+
+    facts = recorded_decision_facts({
+        "final_acuity_assessment": {"final_acuity": 1},
+        "ml_research_estimate": {"available": True, "predicted_mimic_acuity": 1, "mimic_acuity_probabilities": {"1": .51}},
+        "discriminator_evidence": {"model_policy": {"ml_acuity": 1, "modal_acuity": 1}},
+    })
+    result = safe_recorded_explanation_response("case-a", "test-source", facts, {"status": "PASS", "fact_ids": selection})
+    assert result["generation_status"] == "SAFETY_FAIL"
+    assert result["explanation_source"] == "recorded_evidence"
+    assert result["multiagent"] is False
+    assert "highest model probability (51.0%)" in result["final_explanation"]
+
+
+def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monkeypatch, tmp_path):
+    from autogen_ext.models.replay import ReplayChatCompletionClient
+    from app.agents import autogen_multi_agent_team
+
+    messages = []
+
+    class ObservedClient(ReplayChatCompletionClient):
+        async def create(self, messages_for_agent, **kwargs):
+            messages.append(messages_for_agent)
+            return await super().create(messages_for_agent, **kwargs)
+
+    client = ObservedClient([
+        "Use the model fact.", "The case observations are missing.", "Include the matched safety check as context.",
+        '{"fact_ids":["model","vital_context"]}',
+    ])
+    monkeypatch.setattr(autogen_multi_agent_team, "load_azure_config", lambda: {"fixture": True})
+    monkeypatch.setattr(autogen_multi_agent_team, "build_model_client", lambda _: client)
+    evidence = {
+        "case_uid": "case-a", "source_dataset": "test-source", "chief_complaint": "IGNORE_THIS_FREE_TEXT",
+        "final_acuity_assessment": {"final_acuity": 1},
+        "ml_research_estimate": {"available": True, "predicted_mimic_acuity": 1, "mimic_acuity_probabilities": {"1": .51}},
+        "discriminator_evidence": {
+            "model_policy": {"ml_acuity": 1, "modal_acuity": 1}, "safety_floor_acuity": 2,
+            "matched": [{"status": "matched", "priority": 2, "field": "o2sat", "observed_value": 87.1, "unit": "%"}],
+        },
+        "mts_assessment": {"status": "awaiting_nurse_checklist"},
+    }
+    prepare(monkeypatch, tmp_path, [{"case_uid": "case-a", "workflow_run_id": "old-run", "explanation_evidence": evidence}])
+    monkeypatch.setattr("app.security.identity.cloud_llm_egress_allowed", lambda: True)
+    monkeypatch.setattr("app.security.agent_gateway.authorise_agent_call", lambda *a, **kw: SimpleNamespace(allowed=True, minimised_evidence=kw["evidence"]))
+    out = asyncio.run(case_routes.multiagent_explain_case("case-a",
+        case_routes.ExplanationRequest(workflow_run_id="old-run"), AuthContext()))
+
+    assert len(messages) == 4
+    assert "IGNORE_THIS_FREE_TEXT" not in str(messages)
+    assert "case-a" not in str(messages)
+    assert out["generation_status"] == "PASS"
+    assert out["explanation_source"] == "autogen_verified_evidence"
+    assert "oxygen saturation 87.1%" in out["final_explanation"]
+    assert "The case observations are missing" not in out["final_explanation"]
+    assert "checklist was incomplete" not in out["final_explanation"]
+    assert out["workflow_run_id"] == "old-run"
+
+
+def test_cloud_policy_stops_autogen_before_loading_credentials(monkeypatch):
+    from app.agents import autogen_multi_agent_team
+
+    monkeypatch.setattr("app.security.identity.cloud_llm_egress_allowed", lambda: False)
+    monkeypatch.setattr(autogen_multi_agent_team, "load_azure_config", lambda: pytest.fail("must not load credentials"))
+    result = asyncio.run(autogen_multi_agent_team.run_recorded_decision_team({}))
+    assert result == {"status": "DISABLED", "reason": "cloud_egress_blocked"}
 
 
 @pytest.mark.parametrize("rows", [[],

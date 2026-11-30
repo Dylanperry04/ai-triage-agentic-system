@@ -700,22 +700,35 @@ def safe_multiagent_explanation_response(case_uid: str, source_dataset: str,
 
 
 def safe_recorded_explanation_response(case_uid: str, source_dataset: str,
-                                       evidence: Dict[str, Any]) -> Dict[str, Any]:
-    from app.agents.recorded_explanation import explain_recorded_decision
+                                       facts: Dict[str, Any], generation: Dict[str, Any]) -> Dict[str, Any]:
+    from app.agents.recorded_explanation import render_recorded_explanation
 
-    explanation, links = explain_recorded_decision(evidence)
+    status, reason = generation["status"], generation.get("reason")
+    if status == "PASS":
+        try:
+            selected = generation.get("fact_ids")
+            if not isinstance(selected, list):
+                raise ValueError("Missing AutoGen fact selection")
+            explanation, links = render_recorded_explanation(facts, selected)
+        except ValueError:
+            status, reason = "SAFETY_FAIL", "unverified_fact_selection"
+    if status != "PASS":
+        explanation, links = render_recorded_explanation(facts)
+    used_autogen = status == "PASS"
     return {
         "case_uid": case_uid,
         "source_dataset": source_dataset,
         **_traceability(),
-        "multiagent": False,
+        "multiagent": used_autogen,
         "status": "PASS",
-        "explanation_source": "recorded_evidence",
-        "explanation_policy": "recorded_decision_v1",
+        "generation_status": status,
+        "generation_reason": reason,
+        "explanation_source": "autogen_verified_evidence" if used_autogen else "recorded_evidence",
+        "explanation_policy": "recorded_decision_v2",
         "final_explanation": explanation,
         "evidence_links": links,
         "safety_failures": [],
-        "explanation_agent_only": False,
+        "explanation_agent_only": used_autogen,
         "explanation_only": True,
         "clinician_review_required": True,
         "research_only": True,

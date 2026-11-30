@@ -214,6 +214,26 @@ describe("asynchronous patient/run isolation", () => {
     expect(await screen.findByText("Explanation unavailable: Provider unavailable")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
+  it("shows one AutoGen paragraph and labels a saved-evidence fallback on retry", async () => {
+    const text = "Acuity 1 was recommended because it had the highest model probability (56.2%).";
+    api.multiagentExplainCase.mockResolvedValueOnce({
+      status: "PASS", workflow_run_id: "run-a", explanation_source: "autogen_verified_evidence",
+      final_explanation: text, evidence_links: [{ claim: "model", path: "/ml_research_estimate" }],
+    }).mockResolvedValueOnce({
+      status: "PASS", workflow_run_id: "run-a", explanation_source: "recorded_evidence",
+      generation_status: "NOT_CONFIGURED", final_explanation: text,
+    });
+    render(<MultiAgentExplanation caseUid="a" assessmentKey="run-a" canExplain toast={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Explain this decision" }));
+    expect(await screen.findByText("AutoGen · saved assessment")).toBeTruthy();
+    expect(screen.getByText(text).tagName).toBe("P");
+    expect(screen.queryByText("/ml_research_estimate")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run again" }));
+    expect(await screen.findByText("Saved assessment · AutoGen is not configured")).toBeTruthy();
+    expect(api.multiagentExplainCase).toHaveBeenLastCalledWith("a", undefined, "run-a");
+    expect(screen.queryByText("AutoGen · saved assessment")).toBeNull();
+  });
   it("withholds an explanation returned for a different assessment", async () => {
     api.multiagentExplainCase.mockResolvedValue({ status: "PASS", workflow_run_id: "different-run", final_explanation: "WRONG RUN" });
     render(<MultiAgentExplanation caseUid="a" assessmentKey="shown-run" canExplain toast={() => {}} />);

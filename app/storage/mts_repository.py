@@ -80,7 +80,8 @@ def save_explanation(case_uid, workflow_run_id, response):
         "catalog_sha256": (run.get("mts_assessment") or {}).get("catalog_sha256") or catalog_hash(),
         "model_sha256": run.get("model_sha256") or MODEL_SHA256,
         "system_identity": run.get("system_identity") or {},
-        "generation_status": response.get("status"),
+        "generation_status": response.get("generation_status", response.get("status")),
+        "generation_reason": response.get("generation_reason"),
         "explanation_source": response.get("explanation_source"),
         "explanation_policy": response.get("explanation_policy"),
         "evidence_links": response.get("evidence_links") or []})
