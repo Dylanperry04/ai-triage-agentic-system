@@ -23,6 +23,10 @@ on:
         description: "Check AutoGen using software-test evidence in EDTRIAGE"
         type: boolean
         default: false
+      probe_autogen_only:
+        description: "Check the already deployed EDTRIAGE AutoGen provider"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # needed to push the release-* rollback tag after a successful prod deploy
@@ -30,7 +34,7 @@ permissions:
 
 concurrency:
   group: ai-triage-production
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !inputs.probe_autogen_only }}
 
 env:
   PYTHON_VERSION: "3.11"
@@ -73,6 +77,7 @@ jobs:
           echo "targets=$selected" >> "$GITHUB_OUTPUT"
 
   test-and-deploy:
+    if: ${{ !inputs.probe_autogen_only }}
     needs: resolve-targets
     name: Test and deploy ${{ matrix.app }}
     runs-on: ubuntu-latest
@@ -821,41 +826,8 @@ jobs:
       - name: Check the EDTRIAGE AutoGen provider
         if: ${{ inputs.verify_autogen && steps.installed-evidence.outputs.verified == 'true' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          web_args=(--resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}")
-          present="$(az webapp config appsettings list "${web_args[@]}" \
-            --query "[?starts_with(name, 'AZURE_OPENAI_') && value != ''].name" --output tsv)"
-          missing=()
-          for name in AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_KEY AZURE_OPENAI_DEPLOYMENT AZURE_OPENAI_API_VERSION; do
-            if ! grep -Fxq "$name" <<< "$present"; then missing+=("$name"); fi
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::warning::Missing EDTRIAGE AutoGen app settings: ${missing[*]}"
-            exit 0
-          fi
-          filename="alter-autogen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
-          if ! az webapp exec "${web_args[@]}" --mode execute --working-directory /home/site/wwwroot \
-            --command "env PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages python -B -m scripts.verify_decision_explanation --output /home/LogFiles/${filename}" --output none; then
-            echo "::warning::Azure could not start the AutoGen probe in the app container. Required setting names are present."
-            exit 0
-          fi
-          scm_host="$(az webapp show "${web_args[@]}" --query "enabledHostNames[?contains(@, '.scm.')] | [0]" --output tsv)"
-          test -n "$scm_host"
-          token="$(az account get-access-token --query accessToken --output tsv)"
-          for attempt in $(seq 1 12); do
-            if result="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
-              --fail --silent --max-time 7 "https://${scm_host}/api/vfs/LogFiles/${filename}")"; then
-              if jq -e '.status == "PASS"' <<< "$result" >/dev/null; then
-                echo "Verified EDTRIAGE AutoGen with a valid four-agent response."
-              else
-                echo "::warning::EDTRIAGE AutoGen probe $(jq -cr '{status,reason}' <<< "$result")"
-              fi
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "::warning::EDTRIAGE AutoGen probe produced no readable status."
+        continue-on-error: true
+        run: bash scripts/check_edtriage_autogen.sh
 
       - name: Verify matching web and Function build identities
         if: ${{ env.NOTIFICATION_SOURCE_PRESENT == 'true' && env.NOTIFICATION_FUNCTION_NAME != '' }}
@@ -948,6 +920,33 @@ jobs:
               sleep 10
             done
           fi
+
+  verify-autogen-only:
+    name: Verify the running EDTRIAGE AutoGen provider
+    if: ${{ inputs.probe_autogen_only && inputs.target == 'EDTRIAGE' }}
+    needs: resolve-targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.resolve-targets.outputs.targets) }}
+    env:
+      AZURE_WEBAPP_NAME: ${{ matrix.app }}
+      AZURE_RESOURCE_GROUP: ${{ matrix.resource_group }}
+      EXPECTED_SUBSCRIPTION_ID: ${{ matrix.subscription }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets[matrix.client_secret] }}
+          tenant-id: ${{ secrets[matrix.tenant_secret] }}
+          subscription-id: ${{ secrets[matrix.subscription_secret] }}
+      - name: Check the EDTRIAGE AutoGen provider
+        shell: bash
+        run: bash scripts/check_edtriage_autogen.sh
 
   tag-release:
     name: Tag the release after both apps pass
