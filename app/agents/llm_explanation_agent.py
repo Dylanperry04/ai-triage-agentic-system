@@ -335,6 +335,8 @@ def result_to_dict(result: ExplanationResult) -> dict:
 
 async def _request_azure_completion(config: dict, prompt: str):
     from openai import AsyncAzureOpenAI
+    from app.notifications.tool_receipt import runtime_versions
+    from app.security.tool_audit import observe_async_tool
 
     async with asyncio.timeout(EXPLANATION_DEADLINE_SECONDS):
         async with AsyncAzureOpenAI(
@@ -344,15 +346,20 @@ async def _request_azure_completion(config: dict, prompt: str):
             timeout=EXPLANATION_CALL_TIMEOUT_SECONDS,
             max_retries=0,
         ) as client:
-            return await client.chat.completions.create(
-                model=config["deployment"],
-                messages=[
-                    {"role": "system", "content": SYSTEM_INSTRUCTIONS},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0,
-                max_tokens=900,
-            )
+            versions = {**runtime_versions("openai"), "api_version": config["api_version"],
+                        "model": config.get("model", config["deployment"])}
+            async with observe_async_tool("azure_openai.chat_completion", versions=versions) as receipt:
+                response = await client.chat.completions.create(
+                    model=config["deployment"],
+                    messages=[
+                        {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0,
+                    max_tokens=900,
+                )
+                receipt["versions"]["model"] = getattr(response, "model", None) or versions["model"]
+                return response
 
 
 def run_llm_explanation(case_evidence: dict[str, Any],

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from datetime import timedelta
 from contextlib import contextmanager
+import json
 import sqlite3
 import threading
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Protocol
 
 from app.notifications.config import NotificationSettings, SmsRolloutPolicy
+from app.notifications.tool_receipt import receipt_row_key
 from app.notifications.models import (
     NotificationRecord,
     ScheduleRecord,
@@ -22,6 +24,8 @@ from app.notifications.models import (
 
 
 class NotificationRepository(Protocol):
+    def append_tool_receipt(self, record: dict[str, Any]) -> None: ...
+    def recent_tool_receipts(self, limit: int) -> list[dict[str, Any]]: ...
     def create_notification(self, record: NotificationRecord) -> tuple[NotificationRecord, bool]: ...
     def get_notification(self, notification_id: str) -> NotificationRecord | None: ...
     def get_rollout_policy(self) -> SmsRolloutPolicy | None: ...
@@ -272,6 +276,11 @@ class SQLiteNotificationRepository:
                     created_at TEXT NOT NULL,
                     detail_code TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS tool_receipts (
+                    row_key TEXT PRIMARY KEY,
+                    timestamp_utc TEXT NOT NULL,
+                    receipt TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS worker_heartbeats (
                     component TEXT PRIMARY KEY,
                     build_id TEXT NOT NULL,
@@ -327,6 +336,16 @@ class SQLiteNotificationRepository:
         for name, definition in definitions.items():
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+    def append_tool_receipt(self, record: dict[str, Any]) -> None:
+        with self._connect() as db:
+            db.execute("INSERT INTO tool_receipts VALUES (?, ?, ?)",
+                       (receipt_row_key(record), record["timestamp_utc"], json.dumps(record)))
+
+    def recent_tool_receipts(self, limit: int) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT receipt FROM tool_receipts ORDER BY row_key LIMIT ?", (limit,)).fetchall()
+        return [json.loads(row["receipt"]) for row in rows]
 
     def create_notification(self, record: NotificationRecord) -> tuple[NotificationRecord, bool]:
         values = record.as_dict()
@@ -1133,6 +1152,7 @@ class SQLiteNotificationRepository:
             s = db.execute("DELETE FROM schedules WHERE active=0 AND updated_at<=?", (cutoff,)).rowcount
             b = db.execute("DELETE FROM sms_budgets WHERE utc_day<=?", (cutoff_day,)).rowcount
             h = db.execute("DELETE FROM worker_heartbeats WHERE observed_at<=?", (cutoff,)).rowcount
+            t = db.execute("DELETE FROM tool_receipts WHERE timestamp_utc<=?", (cutoff,)).rowcount
             db.execute("COMMIT")
         return {
             "notifications": n,
@@ -1141,6 +1161,7 @@ class SQLiteNotificationRepository:
             "schedules": s,
             "sms_budgets": b,
             "worker_heartbeats": h,
+            "tool_receipts": t,
         }
 
     def reset_demo_state(self, *, now: str, archive_path: Path | None = None) -> dict[str, Any]:
@@ -1251,6 +1272,18 @@ class AzureTableNotificationRepository:
     @staticmethod
     def _entity(partition: str, row: str, value: dict[str, Any]) -> dict[str, Any]:
         return {"PartitionKey": partition, "RowKey": row, **value}
+
+    def append_tool_receipt(self, record: dict[str, Any]) -> None:
+        self.client.create_entity(self._entity("notification_tool_call", receipt_row_key(record), {
+            "timestamp_utc": record["timestamp_utc"], "receipt": json.dumps(record),
+        }))
+
+    def recent_tool_receipts(self, limit: int) -> list[dict[str, Any]]:
+        from itertools import islice
+
+        rows = self.client.query_entities(query_filter="PartitionKey eq 'notification_tool_call'",
+                                          results_per_page=min(limit, 1000), select=["receipt"])
+        return [json.loads(row["receipt"]) for row in islice(rows, limit)]
 
     @staticmethod
     def _clean(entity: dict[str, Any]) -> dict[str, Any]:
@@ -2316,6 +2349,7 @@ class AzureTableNotificationRepository:
             ("notification_read", "read_at", cutoff),
             ("acs_correlation", "created_at", cutoff),
             ("worker_heartbeat", "observed_at", cutoff),
+            ("notification_tool_call", "timestamp_utc", cutoff),
             ("sms_budget", "RowKey", cutoff_day),
             ("schedule", "updated_at", cutoff),
         ):

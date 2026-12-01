@@ -4,6 +4,7 @@ import { T, patientWithEncounter, acuityLabel } from "../theme.js";
 import { Card, Eyebrow, Btn, EmptyState, ErrorNote, Spinner, Pill } from "../atoms.jsx";
 import { api } from "../api.js";
 import MTSTrace from "../MTSTrace.jsx";
+import ToolCalls from "../ToolCalls.jsx";
 
 const toneFor = (a) => /DENIED/i.test(a) ? { c: T.red, bg: T.red50, b: "#EFC5D1" } : /overrid/i.test(a) ? { c: "#8A4B00", bg: T.yellow50, b: "#EEDD9A" } : /escalat/i.test(a) ? { c: T.red, bg: T.red50, b: "#EFC5D1" } : { c: T.slate, bg: "#F1F4F5", b: T.borderSoft };
 const fmtAt = (x) => String(x || "").replace("T", " ").slice(0, 16);
@@ -171,15 +172,17 @@ export default function AuditLog() {
       <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <div>
           <div style={{ fontSize: 19, fontWeight: 700 }}>Audit log</div>
-          <div style={{ fontSize: 13, color: T.slate, marginTop: 2 }}>Recorded decisions and access events, with the actor’s role and identity verification status.</div>
+          <div style={{ fontSize: 13, color: T.slate, marginTop: 2 }}>Recorded decisions, access events and tool calls.</div>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["decisions", "Decisions & workflow"], ["access", "Access events"]].map(([k, label]) => (
-            <button key={k} onClick={() => setView(k)} style={{ fontFamily: T.font, fontSize: 12.5, fontWeight: 700, padding: "6px 13px", borderRadius: 999, cursor: "pointer", border: `1px solid ${view === k ? T.green700 : T.border}`, background: view === k ? T.green700 : T.surface, color: view === k ? "#fff" : T.ink }}>{label}</button>
+          {[["decisions", "Decisions & workflow"], ["access", "Access events"], ["tools", "Tool calls"]].map(([k, label]) => (
+            <button key={k} aria-pressed={view === k} onClick={() => setView(k)} style={{ fontFamily: T.font, fontSize: 12.5, fontWeight: 700, padding: "6px 13px", borderRadius: 999, cursor: "pointer", border: `1px solid ${view === k ? T.green700 : T.border}`, background: view === k ? T.green700 : T.surface, color: view === k ? "#fff" : T.ink }}>{label}</button>
           ))}
         </div>
       </div>
-      {view === "decisions" ? <DecisionsView /> : <AccessView />}
+      {view === "decisions" && <DecisionsView />}
+      {view === "access" && <AccessView />}
+      {view === "tools" && <ToolCalls />}
     </div>
   );
 }

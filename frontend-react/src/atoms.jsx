@@ -99,7 +99,7 @@ export const Eyebrow = ({ children, style }) => (
 export const Card = ({ children, style, className, onClick }) => (
   <div className={className} onClick={onClick} style={{ background: T.surface, border: `1px solid ${T.borderSoft}`, borderRadius: 12, boxShadow: "0 1px 2px rgba(33,43,50,0.05)", ...style }}>{children}</div>
 );
-export const Btn = ({ children, kind = "primary", onClick, style, disabled, title, type = "button" }) => {
+export const Btn = ({ children, kind = "primary", onClick, style, disabled, title, type = "button", "aria-label": ariaLabel }) => {
   const kinds = {
     primary: { background: T.green700, color: "#fff", border: `1px solid ${T.green700}` },
     dark: { background: "#0E3B4D", color: "#fff", border: "1px solid #0E3B4D" },
@@ -108,7 +108,7 @@ export const Btn = ({ children, kind = "primary", onClick, style, disabled, titl
     ghost: { background: "transparent", color: T.slate, border: "1px solid transparent" },
   };
   return (
-    <button type={type} title={title} disabled={disabled} onClick={onClick} className="clickable"
+    <button type={type} title={title} aria-label={ariaLabel} disabled={disabled} onClick={onClick} className="clickable"
       style={{ fontFamily: T.font, fontSize: 13.5, fontWeight: 600, padding: "9px 14px", borderRadius: 9, opacity: disabled ? 0.5 : 1, cursor: disabled ? "default" : "pointer", ...kinds[kind], ...style }}>{children}</button>
   );
 };

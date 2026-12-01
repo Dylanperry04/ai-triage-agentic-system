@@ -31,16 +31,24 @@ from functools import wraps
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from app.api.auth_dependencies import requires, get_auth_context
 from app.api import case_resolver
 from app.security import authz
-from app.security.identity import AuthContext, clinical_attribution_role
+from app.security.identity import AuthContext, ROLE_ED_DOCTOR, ROLE_TRIAGE_NURSE, clinical_attribution_role
 from app.notifications.models import OBSERVATION_TARGET_ROLE, current_notification_target
 from app.schemas.internal import EDTriageCase
 from app.agents.orchestrator import run_workflow
+from app.security.tool_audit import observe_async_tool, observe_tool, tool_execution
+from app.storage.supporting_files import (
+    MAX_BYTES as MAX_SUPPORTING_BYTES,
+    InvalidSupportingFile, attached_supporting_file_ids, public_supporting_file,
+    store_supporting_file, stored_supporting_file, supporting_file_handoff_available,
+)
 
 router = APIRouter()
 _notification_logger = logging.getLogger("alter.notifications.workflow")
@@ -713,6 +721,9 @@ def _workflow_state_for_caller(
 ) -> Dict[str, Any]:
     """Apply clinical-content and AI-review permissions to operational case responses."""
     filtered = dict(state or {})
+    # File access is authorized separately against the current escalation.
+    # General case/queue responses never carry the underlying storage paths.
+    filtered.pop("scan_uploads", None)
     if not authz.has_permission(ctx, authz.PERM_VIEW_CLINICAL_CONTENT):
         filtered.pop("supporting_information", None)
         filtered.pop("information_request_note", None)
@@ -1107,7 +1118,10 @@ def run_assessment(case_uid: str,
         saved = _saved_current_assessment(rc, workflow_state, case)
         if saved is not None:
             return saved
-    result = run_workflow(case, include_llm_explanation=False)
+    run_id = None if preview else str(uuid.uuid4())
+    with tool_execution("assessment_preview" if preview else "triage_assessment",
+                        case_uid=rc.case_uid, workflow_run_id=run_id):
+        result = run_workflow(case, include_llm_explanation=False)
     from app.api import safe_dto
     out = safe_dto.safe_assessment_response(
         rc.case_uid, rc.source_dataset, result.model_dump(mode="json"))
@@ -1119,13 +1133,12 @@ def run_assessment(case_uid: str,
     # Persist the exact workflow run before exposing a run identifier. A real
     # assessment without its audit row cannot later be linked safely to a
     # clinician label, so this is fail-closed in every runtime profile.
-    import uuid as _uuid
     from datetime import datetime, timezone
     from app.schemas.workflow_run import build_workflow_run_record
     from app.storage.workflow_run_repository import append_workflow_run
     from app.config import settings as _settings
     _rec = build_workflow_run_record(
-        result, run_id=str(_uuid.uuid4()),
+        result, run_id=run_id,
         timestamp_utc=datetime.now(timezone.utc).isoformat(), ctx=ctx)
     if prefer_saved:
         _attribute_automatic_assessment(_rec, ctx, "automatic_case_assessment", "ALTER automatic assessment")
@@ -1212,11 +1225,12 @@ def explain_case(case_uid: str, body: ExplanationRequest = ExplanationRequest(),
             if gate.too_long:
                 raise HTTPException(status_code=413, detail="question too long")
             raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
-    result = run_workflow(
-        case,
-        include_llm_explanation=True,
-        clinician_question=screened_question,
-    )
+    with tool_execution("case_explanation", case_uid=rc.case_uid):
+        result = run_workflow(
+            case,
+            include_llm_explanation=True,
+            clinician_question=screened_question,
+        )
     out = safe_dto.safe_explanation_response(
         rc.case_uid, rc.source_dataset, result.model_dump(mode="json"))
     safe_dto.assert_no_raw_identifiers(out)
@@ -1254,7 +1268,8 @@ async def multiagent_explain_case(
         # explanation without displaying a particular recorded assessment.
         workflow_state = _latest_workflow_state(rc.case_uid)
         case = EDTriageCase(**_case_dict_with_workflow_updates(rc.case, workflow_state))
-        result = run_workflow(case, include_llm_explanation=False)
+        with tool_execution("explanation_preview", case_uid=rc.case_uid):
+            result = run_workflow(case, include_llm_explanation=False)
         evidence = safe_dto.safe_multiagent_evidence(
             rc.case_uid, rc.source_dataset, result.model_dump(mode="json"))
     safe_dto.assert_no_raw_identifiers(evidence)
@@ -1276,28 +1291,33 @@ async def multiagent_explain_case(
         raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
 
     if explain_saved_decision:
-        from starlette.concurrency import run_in_threadpool
         from app.agents.recorded_explanation import recorded_decision_facts
         from app.agents.autogen_multi_agent_team import run_recorded_decision_team
         from app.ml.decision_drivers import saved_model_drivers
+        from app.notifications.tool_receipt import runtime_versions
 
-        model_drivers = await run_in_threadpool(saved_model_drivers, record)
-        try:
-            facts = recorded_decision_facts(gate.minimised_evidence or {}, model_drivers)
-        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
-            raise HTTPException(status_code=409, detail="Saved decision evidence is inconsistent or incomplete.") from exc
-        generation = ({"status": "DISABLED", "reason": "operator_disabled"} if _multiagent_acuity_explanation_disabled()
-                      else await run_recorded_decision_team(facts))
-        out = safe_dto.safe_recorded_explanation_response(rc.case_uid, rc.source_dataset, facts, generation)
+        with tool_execution("decision_explanation", case_uid=rc.case_uid, workflow_run_id=body.workflow_run_id):
+            model_drivers = await run_in_threadpool(saved_model_drivers, record)
+            try:
+                facts = recorded_decision_facts(gate.minimised_evidence or {}, model_drivers)
+            except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+                raise HTTPException(status_code=409, detail="Saved decision evidence is inconsistent or incomplete.") from exc
+            async with observe_async_tool("autogen.explanation_team",
+                                          versions=runtime_versions("autogen-agentchat", "autogen-core", "autogen-ext")) as receipt:
+                generation = ({"status": "DISABLED", "reason": "operator_disabled"} if _multiagent_acuity_explanation_disabled()
+                              else await run_recorded_decision_team(facts))
+                out = safe_dto.safe_recorded_explanation_response(rc.case_uid, rc.source_dataset, facts, generation)
+                receipt.update(status=out["generation_status"].lower(), reason_code=out["generation_reason"])
         if model_drivers:
             out["model_driver_evidence"] = model_drivers
     else:
         from app.agents.autogen_multi_agent_team import run_case_uid_team_explanation
-        team_result = await run_case_uid_team_explanation(
-            rc.case_uid,
-            gate.minimised_evidence or evidence,
-            screened_question,
-        )
+        with tool_execution("case_explanation", case_uid=rc.case_uid, workflow_run_id=body.workflow_run_id):
+            team_result = await run_case_uid_team_explanation(
+                rc.case_uid,
+                gate.minimised_evidence or evidence,
+                screened_question,
+            )
         status = str(team_result.get("status") or "")
         if status in ("SAFETY_FAIL", "ERROR"):
             reason = "multiagent_safety_filter_failed" if status == "SAFETY_FAIL" else "multiagent_team_failed"
@@ -1922,51 +1942,6 @@ _ALLOWED_FOLLOWUP_VITALS = {
     "temperature": (50.0, 115.0),   # Fahrenheit range (MIMIC default unit)
     "pain": (0.0, 10.0),            # 0 = no pain is a valid observation
 }
-_MAX_SUPPORTING_UPLOAD_BYTES = 50 * 1024 * 1024
-_ALLOWED_SUPPORTING_UPLOAD_TYPES = {
-    "application/dicom",
-    "application/octet-stream",
-    "application/pdf",
-    "image/bmp",
-    "image/dicom",
-    "image/heic",
-    "image/heif",
-    "image/jpeg",
-    "image/png",
-    "image/tiff",
-    "image/webp",
-}
-_SAFE_UPLOAD_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def _safe_upload_filename(filename: str) -> str:
-    from app.security.redaction import redact_text
-
-    raw = str(filename or "").replace("\\", "/").split("/")[-1].strip()
-    raw = redact_text(raw)[:128]
-    clean = _SAFE_UPLOAD_NAME_RE.sub("_", raw).strip("._-")
-    return clean or "supporting-file"
-
-
-def _supporting_upload_dir(case_uid: str):
-    from app.config import settings
-    from app.security.local_paths import credentialed_artifact_path
-
-    base = credentialed_artifact_path(
-        settings.processed_dir / "supporting_uploads",
-        purpose="supporting scan upload output",
-    )
-    case_dir = _SAFE_UPLOAD_NAME_RE.sub("_", case_uid)[:96].strip("._-")
-    path = base / (case_dir or "case")
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def _supporting_upload_storage_ref(case_uid: str, stored_filename: str) -> str:
-    case_dir = _SAFE_UPLOAD_NAME_RE.sub("_", case_uid)[:96].strip("._-") or "case"
-    return f"supporting_uploads/{case_dir}/{stored_filename}"
-
-
 class FollowupBody(BaseModel):
     # A follow-up reruns the case with updated TRIAGE-TIME vitals to compare
     # acuity. Only an allow-list of vital keys is accepted, each numeric and
@@ -2044,7 +2019,7 @@ class FollowupBody(BaseModel):
                     size = int(clean["size_bytes"])
                 except (TypeError, ValueError):
                     raise ValueError("scan upload size_bytes must be numeric.")
-                if size < 0 or size > 50 * 1024 * 1024:
+                if size < 0 or size > MAX_SUPPORTING_BYTES:
                     raise ValueError("scan upload metadata exceeds 50MB per file limit.")
                 clean["size_bytes"] = size
             out.append(clean)
@@ -2081,7 +2056,8 @@ def _run_followup_workflows(
     previous_state = _latest_workflow_state(rc.case_uid)
     base_case_dict = _case_dict_with_workflow_updates(rc.case, previous_state)
     previous = EDTriageCase(**base_case_dict)
-    prev_result = run_workflow(previous, include_llm_explanation=False)
+    with tool_execution("reassessment_baseline", case_uid=rc.case_uid):
+        prev_result = run_workflow(previous, include_llm_explanation=False)
     new_case_dict = dict(base_case_dict)
     triage = dict(new_case_dict.get("triage") or {})
     if updated_vitals:
@@ -2116,16 +2092,15 @@ def _final_acuity_from_workflow(result) -> Any:
 @router.post("/cases/{case_uid}/supporting-uploads")
 async def upload_supporting_scan(
     case_uid: str,
+    request: Request,
     file: UploadFile = File(...),
     ctx: AuthContext = Depends(requires(
         authz.PERM_PROVIDE_REQUESTED_INFORMATION, "upload_supporting_scan"
     )),
 ):
-    if _patient_data_mode():
-        raise HTTPException(
-            status_code=503,
-            detail="Supporting file uploads require durable clinical storage in patient-data mode.",
-        )
+    if ROLE_TRIAGE_NURSE not in _ctx_role_set(ctx):
+        raise HTTPException(403, "The Triage Nurse attaches supporting files.")
+    _require_supporting_file_profile(request, ctx)
     rc = _resolve_or_404(case_uid)
     previous_state = _latest_workflow_state(rc.case_uid)
     if _is_case_closed(previous_state):
@@ -2133,61 +2108,106 @@ async def upload_supporting_scan(
             status_code=409,
             detail="case is discharged/closed and cannot receive supporting files",
         )
-    filename = _safe_upload_filename(file.filename or "")
-    content_type = (file.content_type or "application/octet-stream").lower()
-    if content_type not in _ALLOWED_SUPPORTING_UPLOAD_TYPES:
-        raise HTTPException(
-            status_code=415,
-            detail="Unsupported file type. Upload MRI/X-ray images, DICOM, or PDF documents.",
-        )
-    upload_id = uuid.uuid4().hex
-    stored_filename = f"{upload_id}_{filename}"
-    dest = _supporting_upload_dir(rc.case_uid) / stored_filename
-    digest = hashlib.sha256()
-    size = 0
     try:
-        with dest.open("wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > _MAX_SUPPORTING_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Supporting file exceeds the 50MB upload limit.",
-                    )
-                digest.update(chunk)
-                out.write(chunk)
-    except HTTPException:
-        try:
-            dest.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+        with tool_execution("upload_supporting_file", case_uid=rc.case_uid,
+                            workflow_run_id=previous_state.get("latest_workflow_run_id")):
+            async with observe_async_tool("supporting_files.store") as receipt:
+                stored = await run_in_threadpool(
+                    store_supporting_file, rc.case_uid, file.file, file.filename or "",
+                    (file.content_type or "application/octet-stream").lower(),
+                )
+                receipt["attachment_ref"] = stored["upload_id"]
+                return stored
+    except InvalidSupportingFile as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     finally:
         await file.close()
-    if size <= 0:
-        try:
-            dest.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise HTTPException(status_code=422, detail="Uploaded file was empty.")
-    return {
-        "upload_id": upload_id,
-        "filename": filename,
-        "content_type": content_type,
-        "size_bytes": size,
-        "sha256": digest.hexdigest(),
-        "storage_ref": _supporting_upload_storage_ref(rc.case_uid, stored_filename),
-        "analysis_status": "uploaded_pending_clinician_review",
-        "bytes_stored": True,
-    }
+
+
+def _require_supporting_file_profile(request: Request, ctx: AuthContext):
+    if _patient_data_mode():
+        raise HTTPException(503, "Supporting files require durable clinical storage in patient-data mode.")
+    if not supporting_file_handoff_available(ctx, request.client.host if request.client else None):
+        raise HTTPException(403, "Hosted file handoff requires verified staff sign-in.")
+
+
+def _supporting_file_access(case_uid: str, request: Request, ctx: AuthContext):
+    roles = _ctx_role_set(ctx)
+    can_record = ROLE_TRIAGE_NURSE in roles and authz.has_permission(ctx, authz.PERM_PROVIDE_REQUESTED_INFORMATION)
+    can_review = ROLE_ED_DOCTOR in roles and authz.has_permission(ctx, authz.PERM_REVIEW_ESCALATION)
+    if not (can_record or can_review):
+        raise HTTPException(403, "Supporting files are restricted to clinical handoff.")
+    _require_supporting_file_profile(request, ctx)
+    rc = _resolve_or_404(case_uid)
+    state = _latest_workflow_state(rc.case_uid)
+    if not can_record and (not _active_escalation_exists(state)
+                           or state.get("escalation_target_role") not in {None, "", "ed_doctor"}):
+        raise HTTPException(404, "No supporting file handoff for this case.")
+    return rc.case_uid, state
+
+
+@router.get("/cases/{case_uid}/supporting-uploads")
+def list_supporting_files(
+    case_uid: str, request: Request, response: Response,
+    ctx: AuthContext = Depends(requires(authz.PERM_VIEW_CLINICAL_CONTENT, "list_supporting_files")),
+):
+    canonical_uid, state = _supporting_file_access(case_uid, request, ctx)
+    attached = attached_supporting_file_ids(state)
+    files = []
+    for upload_id in attached:
+        stored = stored_supporting_file(canonical_uid, upload_id)
+        if stored:
+            files.append(public_supporting_file(stored[0]))
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"files": files, "unavailable_count": len(attached) - len(files)}
+
+
+@router.get("/cases/{case_uid}/supporting-uploads/{upload_id}")
+def download_supporting_file(
+    case_uid: str, upload_id: str, request: Request,
+    ctx: AuthContext = Depends(requires(authz.PERM_VIEW_CLINICAL_CONTENT, "download_supporting_file")),
+):
+    canonical_uid, state = _supporting_file_access(case_uid, request, ctx)
+    with tool_execution("consultant_file_handoff", case_uid=canonical_uid,
+                        workflow_run_id=state.get("latest_workflow_run_id")):
+        with observe_tool("supporting_files.download") as receipt:
+            stored = (stored_supporting_file(canonical_uid, upload_id)
+                      if upload_id in attached_supporting_file_ids(state) else None)
+            if not stored:
+                raise HTTPException(404, "The file is unavailable for this case.")
+            record, path = stored
+            try:
+                with path.open("rb") as file:
+                    digest = hashlib.file_digest(file, "sha256").hexdigest()
+            except OSError as exc:
+                raise HTTPException(503, "The supporting file could not be read.") from exc
+            if digest != record.get("sha256"):
+                raise HTTPException(503, "The supporting file could not be verified.")
+            receipt.update(status="verified_for_download", attachment_ref=upload_id)
+            return FileResponse(path, filename=record["filename"], media_type="application/octet-stream",
+                                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def _verify_followup_uploads(case_uid: str, uploads: list[dict]) -> list[dict]:
+    verified = []
+    for item in uploads:
+        if item["bytes_stored"]:
+            stored = stored_supporting_file(case_uid, item.get("upload_id", ""))
+            if not stored:
+                raise HTTPException(422, "A supporting upload could not be verified for this case.")
+            verified.append(stored[0])
+        else:
+            # Retain historical metadata-only follow-ups without creating a download.
+            verified.append({key: value for key, value in item.items()
+                             if key in {"filename", "content_type", "size_bytes", "bytes_stored"}} | {
+                                 "analysis_status": "metadata_recorded_pending_multimodal_analysis",
+                             })
+    return verified
 
 
 @router.post("/cases/{case_uid}/followups")
 @_serialized_case_transition
-def followup_case(case_uid: str, body: FollowupBody,
+def followup_case(case_uid: str, body: FollowupBody, request: Request,
                   ctx: AuthContext = Depends(requires(authz.PERM_VIEW_CASE, "followup_case_identity"))):
     if body.updated_vitals:
         _require_action_permission(ctx, authz.PERM_UPDATE_VITALS, "update_vitals", case_uid=case_uid)
@@ -2210,8 +2230,16 @@ def followup_case(case_uid: str, body: FollowupBody,
             status_code=422,
             detail="Provide updated vitals, complaint/context, or scan metadata for reassessment.",
         )
-    prev_result, new_result, changed_vitals = _run_followup_workflows(
-        rc, body.updated_vitals, body.updated_complaint)
+    if body.scan_uploads:
+        if any(item["bytes_stored"] for item in body.scan_uploads):
+            if ROLE_TRIAGE_NURSE not in _ctx_role_set(ctx):
+                raise HTTPException(403, "The Triage Nurse attaches supporting files.")
+            _require_supporting_file_profile(request, ctx)
+        body.scan_uploads = _verify_followup_uploads(rc.case_uid, body.scan_uploads)
+    new_workflow_run_id = str(uuid.uuid4())
+    with tool_execution("reassessment", case_uid=rc.case_uid, workflow_run_id=new_workflow_run_id):
+        prev_result, new_result, changed_vitals = _run_followup_workflows(
+            rc, body.updated_vitals, body.updated_complaint)
     prev_a, new_a = (
         _final_acuity_from_workflow(prev_result),
         _final_acuity_from_workflow(new_result),
@@ -2227,7 +2255,6 @@ def followup_case(case_uid: str, body: FollowupBody,
     from app.storage.workflow_run_repository import append_workflow_run
 
     now = datetime.now(timezone.utc).isoformat()
-    new_workflow_run_id = str(_uuid.uuid4())
     new_run_record = build_workflow_run_record(
         new_result, new_workflow_run_id, now, ctx=ctx,
     )
@@ -2395,14 +2422,31 @@ def followup_case(case_uid: str, body: FollowupBody,
             "note": redact_text(body.updated_context),
             "recorded_at": now,
         }
+    attachment_refs = []
     if body.scan_uploads:
-        workflow_state_payload["scan_uploads"] = body.scan_uploads
+        # Keep each verified upload linked when subsequent observations arrive.
+        current_ids = set(attached_supporting_file_ids(previous_state))
+        existing = [item for item in (previous_state.get("scan_uploads") or [])
+                    if isinstance(item, dict) and item.get("upload_id") in current_ids]
+        for item in body.scan_uploads:
+            upload_id = item.get("upload_id")
+            if not upload_id or upload_id not in current_ids:
+                existing.append(item)
+                if upload_id:
+                    current_ids.add(upload_id)
+                    attachment_refs.append(upload_id)
+        workflow_state_payload["scan_uploads"] = existing
     from app.services.observation_update import observation_transition
     workflow_state_payload.update(observation_transition(previous_state, ctx=ctx, now=now,
         assessed_measurements=body.updated_vitals.keys()))
     workflow_state = _append_workflow_state(
         _merge_workflow_state(previous_state, workflow_state_payload)
     )
+    if attachment_refs:
+        with tool_execution("save_supporting_files", case_uid=rc.case_uid, workflow_run_id=new_workflow_run_id):
+            for upload_id in attachment_refs:
+                with observe_tool("supporting_files.attach") as receipt:
+                    receipt.update(status="attached", attachment_ref=upload_id)
     if _active_escalation_exists(workflow_state):
         out.update({
             "escalation_required": True,
@@ -2657,8 +2701,9 @@ def followup_explain_case(
     rc = _resolve_or_404(case_uid)
     from app.api import safe_dto
 
-    prev_result, new_result, changed_vitals = _run_followup_workflows(
-        rc, body.updated_vitals, body.updated_complaint)
+    with tool_execution("reassessment_preview", case_uid=rc.case_uid):
+        prev_result, new_result, changed_vitals = _run_followup_workflows(
+            rc, body.updated_vitals, body.updated_complaint)
     evidence = safe_dto.safe_followup_multiagent_evidence(
         rc.case_uid,
         rc.source_dataset,
@@ -2693,10 +2738,11 @@ def followup_explain_case(
         raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
 
     from app.agents.llm_explanation_agent import run_llm_explanation
-    explanation = run_llm_explanation(
-        gate.minimised_evidence or evidence,
-        clinician_question=screened_question,
-    )
+    with tool_execution("followup_explanation", case_uid=rc.case_uid):
+        explanation = run_llm_explanation(
+            gate.minimised_evidence or evidence,
+            clinician_question=screened_question,
+        )
     out = safe_dto.safe_followup_explanation_response(
         rc.case_uid,
         rc.source_dataset,
@@ -2724,8 +2770,9 @@ async def followup_multiagent_explain_case(
     rc = _resolve_or_404(case_uid)
     from app.api import safe_dto
 
-    prev_result, new_result, changed_vitals = _run_followup_workflows(
-        rc, body.updated_vitals, body.updated_complaint)
+    with tool_execution("reassessment_preview", case_uid=rc.case_uid):
+        prev_result, new_result, changed_vitals = _run_followup_workflows(
+            rc, body.updated_vitals, body.updated_complaint)
     evidence = safe_dto.safe_followup_multiagent_evidence(
         rc.case_uid,
         rc.source_dataset,
@@ -2761,11 +2808,12 @@ async def followup_multiagent_explain_case(
         raise HTTPException(status_code=400, detail=f"question blocked: {gate.reason}")
 
     from app.agents.autogen_multi_agent_team import run_case_uid_team_explanation
-    team_result = await run_case_uid_team_explanation(
-        rc.case_uid,
-        gate.minimised_evidence or evidence,
-        screened_question,
-    )
+    with tool_execution("followup_explanation", case_uid=rc.case_uid):
+        team_result = await run_case_uid_team_explanation(
+            rc.case_uid,
+            gate.minimised_evidence or evidence,
+            screened_question,
+        )
     status = str(team_result.get("status") or "")
     if status == "SAFETY_FAIL":
         raise HTTPException(

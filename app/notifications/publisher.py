@@ -11,6 +11,7 @@ from typing import Any
 from app.notifications.config import NotificationSettings
 from app.notifications.models import parse_utc, utc_iso, utc_now
 from app.notifications.repository import NotificationRepository
+from app.notifications.tool_receipt import capture_tool, runtime_versions
 
 
 logger = logging.getLogger("alter.notifications.publisher")
@@ -138,7 +139,11 @@ def reconcile_outbox(
         ):
             continue
         try:
-            publisher.publish(entity_type, value)
+            with capture_tool(repository.append_tool_receipt, "azure.service_bus", "publish_notification_work",
+                              versions=runtime_versions("azure-servicebus"),
+                              case_uid=value.get("case_uid"), notification_ref=entity_id) as receipt:
+                publisher.publish(entity_type, value)
+                receipt["status"] = "published"
             if repository.mark_published(
                 entity_type, entity_id, generation, reconciler_id, utc_iso()
             ):

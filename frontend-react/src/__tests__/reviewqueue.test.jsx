@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 
 /* Mock the API layer so the component renders without a backend. */
 vi.mock("../api.js", () => ({
@@ -9,6 +9,8 @@ vi.mock("../api.js", () => ({
     runAssessment: vi.fn(() => Promise.resolve({ final_category: "Urgent (Yellow)" })),
     previewAssessment: vi.fn(() => Promise.resolve({ final_category: "Urgent (Yellow)" })),
     getCase: vi.fn(() => Promise.resolve({})),
+    supportingFiles: vi.fn(() => Promise.resolve({ files: [], unavailable_count: 0 })),
+    downloadSupportingFile: vi.fn(),
     workflowQueue: vi.fn(() => Promise.resolve({
       rows: [{ case_uid: "demo-case-0001", case_status: "accepted", review_status: "accepted_as_presented", latest_workflow_run_id: "run-1", latest_system_acuity: 3 }],
     })),
@@ -17,10 +19,11 @@ vi.mock("../api.js", () => ({
     discharge: vi.fn(), closeAdmitted: vi.fn(), requestInfo: vi.fn(),
     confirmEscalation: vi.fn(), resolveEscalation: vi.fn(),
   },
+  saveDownload: vi.fn(),
 }));
 
 import ReviewQueue from "../views/ReviewQueue.jsx";
-import { api } from "../api.js";
+import { api, saveDownload } from "../api.js";
 
 const CASE = {
   case_uid: "demo-case-0001",
@@ -40,7 +43,7 @@ const CASE_2 = {
   display_identifier: "Patient 900002",
   triage: { chiefcomplaint: "ankle injury" },
 };
-const sessionFor = (role) => ({ roles: [role], permissions: role === "triage_nurse"
+const sessionFor = (role) => ({ roles: [role], supporting_file_handoff_available: true, permissions: role === "triage_nurse"
   ? ["can_view_case", "can_view_workflow_queue", "can_request_information", "can_record_mts_checklist", "can_update_vitals"]
   : role === "ed_doctor"
     ? ["can_view_case", "can_view_workflow_queue", "can_request_information", "can_review_escalation", "can_resolve_escalation", "can_close_case"]
@@ -136,5 +139,23 @@ describe("ReviewQueue disposition gating mirrors backend _CASE_CLOSE_ROLES", () 
 
     expect(await screen.findByText("Confirm acuity & resolve")).toBeTruthy();
     expect(screen.queryByText(/historical case has no exact workflow-run link/i)).toBeNull();
+  });
+
+  it("downloads the attached report from the escalated case", async () => {
+    api.workflowQueue.mockResolvedValueOnce({
+      rows: [{ case_uid: CASE.case_uid, case_status: "escalation_requested", escalation_status: "requested" }],
+    });
+    api.supportingFiles.mockResolvedValueOnce({
+      files: [{ upload_id: "file-1", filename: "radiology.pdf", size_bytes: 1234 }],
+      unavailable_count: 0,
+    });
+    const download = { filename: "radiology.pdf", blob: new Blob() };
+    api.downloadSupportingFile.mockResolvedValueOnce(download);
+    render(<ReviewQueue cases={[CASE]} refresh={() => {}} decisionMap={{}} toast={() => {}}
+      session={sessionFor("ed_doctor")} escalationsOnly />);
+    fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Download radiology.pdf" }));
+    expect(api.downloadSupportingFile).toHaveBeenCalledWith(CASE.case_uid, "file-1");
+    await waitFor(() => expect(saveDownload).toHaveBeenCalledWith(download));
   });
 });

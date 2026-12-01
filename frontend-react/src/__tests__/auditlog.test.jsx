@@ -13,18 +13,48 @@ vi.mock("../api.js", () => ({
       }],
     })),
     auditEvents: vi.fn(() => Promise.resolve({ events: [] })),
+    toolCalls: vi.fn(() => Promise.resolve({
+      tool_calls: [{ record_id: "event1", timestamp_utc: "2026-09-01T10:00:00Z",
+        tool: "catboost.inference", status: "succeeded", operation: "triage_assessment", duration_ms: 87,
+        versions: { catboost: "1.2.5" }, workflow_run_id: "run-1" }],
+      notification_audit_status: "available", receipt_write_failures_since_start: 0,
+    })),
+    downloadToolCalls: vi.fn(() => Promise.resolve({ blob: new Blob(), filename: "tool_calls.jsonl" })),
     downloadAuditJourney: vi.fn(() => Promise.resolve({
       blob: new Blob(["complete"]), filename: "audit-complete-patient-journeys.csv",
     })),
   },
+  saveDownload: vi.fn(),
 }));
 
-import { api } from "../api.js";
+import { api, saveDownload } from "../api.js";
 import AuditLog from "../views/AuditLog.jsx";
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+describe("operational tool audit", () => {
+  it("shows outcomes and runtime versions and downloads the separate JSONL", async () => {
+    render(<AuditLog />);
+    fireEvent.click(screen.getByRole("button", { name: "Tool calls" }));
+    expect(await screen.findByText("CatBoost inference")).toBeTruthy();
+    expect(screen.getByText("succeeded")).toBeTruthy();
+    expect(screen.getByText("87 ms")).toBeTruthy();
+    fireEvent.click(screen.getByText("Versions and references"));
+    expect(screen.getByText("1.2.5")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Download JSONL" }));
+    await waitFor(() => expect(saveDownload).toHaveBeenCalledWith(expect.objectContaining({ filename: "tool_calls.jsonl" })));
+  });
+
+  it("warns when notification receipts could not be read", async () => {
+    api.toolCalls.mockResolvedValueOnce({ tool_calls: [], notification_audit_status: "unavailable" });
+    render(<AuditLog />);
+    fireEvent.click(screen.getByRole("button", { name: "Tool calls" }));
+    expect(await screen.findByText(/some tool-call records are unavailable/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Download JSONL" }).disabled).toBe(true);
+  });
 });
 
 describe("complete audit journey export", () => {

@@ -311,6 +311,12 @@ def test_queue_redelivery_cannot_submit_same_notification_twice(tmp_path):
     assert dispatch_notification(record.notification_id, settings=settings, repository=repository, provider=provider) == "submitted"
     assert dispatch_notification(record.notification_id, settings=settings, repository=repository, provider=provider) == "submitted"
     assert len(provider.calls) == 1
+    receipt, = repository.recent_tool_receipts(20)
+    assert receipt["tool"] == "sms.provider" and receipt["status"] == "accepted"
+    assert receipt["notification_ref"] == record.notification_id
+    assert receipt["http_status"] == 202
+    assert settings.demo_recipient_e164 not in json.dumps(receipt)
+    assert record.body not in json.dumps(receipt)
 
 
 def test_known_429_is_retryable_but_transport_timeout_is_ambiguous(tmp_path):
@@ -330,6 +336,9 @@ def test_known_429_is_retryable_but_transport_timeout_is_ambiguous(tmp_path):
         ambiguous_record.notification_id, settings=settings, repository=repository, provider=AmbiguousProvider()
     ) == "ambiguous"
     assert repository.get_notification(ambiguous_record.notification_id).sms_state == "ambiguous"
+    ambiguous, retryable = repository.recent_tool_receipts(20)
+    assert ambiguous["status"] == "ambiguous"
+    assert retryable["status"] == "rejected" and retryable["http_status"] == 429
 
 
 def test_invalid_accepted_message_id_is_ambiguous_and_never_retried(tmp_path):

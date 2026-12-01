@@ -25,6 +25,7 @@ from app.security.identity import (
     demo_role_switcher_allowed,
     local_credentialed_research_mode,
 )
+from app.storage.supporting_files import supporting_file_handoff_available
 
 router = APIRouter()
 
@@ -48,7 +49,7 @@ def _ctx_payload(ctx: AuthContext) -> Dict[str, Any]:
 
 
 @router.get("/auth/session")
-def auth_session(ctx: AuthContext = Depends(get_auth_context)) -> Dict[str, Any]:
+def auth_session(ctx: AuthContext = Depends(get_auth_context), request: Request = None) -> Dict[str, Any]:
     """Return the backend-resolved session/permission view for the frontend."""
     import os
 
@@ -98,6 +99,8 @@ def auth_session(ctx: AuthContext = Depends(get_auth_context)) -> Dict[str, Any]
         ),
         "azure_supervisor_demo_mode": azure_demo,
         "real_authentication": not bool(ctx.is_demo_stub),
+        "supporting_file_handoff_available": supporting_file_handoff_available(
+            ctx, request.client.host if request and request.client else None),
         "logout_url": "/.auth/logout?post_logout_redirect_uri=%2F" if (
             ctx.authenticated and ctx.source == "azure_trusted_header" and not ctx.is_demo_stub) else None,
         "current_mode": (

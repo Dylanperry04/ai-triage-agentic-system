@@ -311,12 +311,18 @@ def governance_wandb_status():
 def governance_log_wandb(body: WandbLogRequest):
     """Perform optional W&B logging on the backend behind RBAC/audit."""
     from app.governance.wandb_logging import log_governance_run
+    from app.notifications.tool_receipt import runtime_versions
+    from app.security.tool_audit import observe_tool, tool_execution
 
-    return log_governance_run(
-        body.project,
-        body.policy_results,
-        body.red_team_results,
-        body.model_metrics,
-        run_name=body.run_name,
-        mode=body.mode,
-    )
+    with tool_execution(f"governance_metrics_{body.mode}"), observe_tool("wandb.governance",
+                                                                         versions=runtime_versions("wandb")) as receipt:
+        result = log_governance_run(
+            body.project,
+            body.policy_results,
+            body.red_team_results,
+            body.model_metrics,
+            run_name=body.run_name,
+            mode=body.mode,
+        )
+        receipt["status"] = result["status"].lower()
+        return result

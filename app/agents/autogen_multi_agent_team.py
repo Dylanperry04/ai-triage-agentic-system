@@ -554,15 +554,19 @@ def build_case_uid_intake_validation_safety_explanation_team(
 
     def get_verified_evidence_for_case(case_uid: str) -> dict:
         """Return already-computed, minimized evidence for one pseudonymous case."""
-        if str(case_uid or "") != expected_case_uid:
-            return {
-                "error": "No evidence is available for that pseudonymous case_uid.",
-                "policy": (
-                    "The live AutoGen tool is scoped to one already-resolved "
-                    "case_uid and never exposes raw identifiers."
-                ),
-            }
-        return dict(safe_evidence)
+        from app.security.tool_audit import observe_tool
+
+        with observe_tool("clinical_evidence.lookup") as receipt:
+            if str(case_uid or "") != expected_case_uid:
+                receipt.update(status="rejected", reason_code="case_scope_mismatch")
+                return {
+                    "error": "No evidence is available for that pseudonymous case_uid.",
+                    "policy": (
+                        "The live AutoGen tool is scoped to one already-resolved "
+                        "case_uid and never exposes raw identifiers."
+                    ),
+                }
+            return dict(safe_evidence)
 
     from app.security.agent_gateway import assert_agents_have_no_action_tools
     _tool_name = getattr(

@@ -139,8 +139,9 @@ def _azure_plan(question: str) -> dict[str, Any] | None:
             azure_endpoint=config["endpoint"], api_key=config["api_key"],
             api_version=config["api_version"],
         )
-        completion = client.chat.completions.create(
-            model=config["deployment"], temperature=0, max_tokens=220,
+        from app.security.tool_audit import audit_planner_completion
+        completion = audit_planner_completion(
+            client, config, temperature=0, max_tokens=220,
             messages=[
                 {
                     "role": "system",

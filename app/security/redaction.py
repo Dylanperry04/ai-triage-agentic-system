@@ -61,6 +61,7 @@ SAFE_METADATA_STRING_KEYS = {
 # address, or a raw numeric patient identifier merely by placing it under one of
 # these keys.
 SAFE_OPAQUE_IDENTIFIER_KEYS = {
+    "upload_id",
     "record_id", "reference_id", "supersedes_record_id", "explanation_id", "mts_checklist_revision", "checklist_revision", "expected_revision",
     "run_id", "workflow_run_id", "latest_workflow_run_id", "review_id",
     "last_review_id", "rerun_id", "training_run_id", "action_id",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from app.notifications.models import (
 from app.notifications.recipient import DemoAllowlistRecipientResolver
 from app.notifications.repository import NotificationRepository, get_notification_repository
 from app.notifications.service import materialize_schedule
+from app.notifications.tool_receipt import capture_tool, runtime_versions
 
 
 logger = logging.getLogger("alter.notifications.worker")
@@ -292,6 +294,42 @@ def _exception_classification(exc: Exception) -> tuple[str, str]:
     return "ambiguous", "acs_transport_outcome_unknown"
 
 
+def _submit_to_sms_provider(transport, store, config, record, *, recipient: str, message: str):
+    if isinstance(transport, InfobipDirectSmsProvider):
+        tool = "infobip.sms"
+        versions = {**runtime_versions("requests"), "api_version": "sms-v3"}
+    elif isinstance(transport, AzureCommunicationSmsProvider) and config.messaging_connect_api_key:
+        tool = "azure.messaging_connect.infobip"
+        versions = {**runtime_versions("requests"), "api_version": config.messaging_connect_api_version}
+    elif isinstance(transport, AzureCommunicationSmsProvider):
+        tool = "azure.communication_services.sms"
+        versions = runtime_versions("azure-communication-sms")
+    else:
+        tool, versions = "sms.provider", {}
+
+    with capture_tool(store.append_tool_receipt, tool, "submit_notification_sms",
+                      versions=versions, case_uid=record.case_uid, notification_ref=record.notification_id) as receipt:
+        try:
+            result = transport.send(sender=config.sms_sender, recipient=recipient, message=message,
+                                    tag=record.notification_id)
+        except Exception as exc:
+            classification, reason = _exception_classification(exc)
+            receipt.update(status=classification if classification != "permanent" else "failed",
+                           reason_code=reason, http_status=getattr(exc, "status_code", None))
+            raise
+        receipt["http_status"] = result.http_status_code or None
+        if result.successful:
+            try:
+                validate_identifier("provider_message_id", result.message_id)
+                receipt.update(status="accepted",
+                               delivery_ref=hashlib.sha256(result.message_id.encode("utf-8")).hexdigest()[:32])
+            except ValueError:
+                receipt.update(status="ambiguous", reason_code="provider_id_invalid_or_missing")
+        else:
+            receipt["status"] = "rejected"
+        return result
+
+
 def _cancel_if_rollout_policy_revoked(
     *,
     store: NotificationRepository,
@@ -452,12 +490,8 @@ def dispatch_notification(
         return policy_outcome
 
     try:
-        result = transport.send(
-            sender=config.sms_sender,
-            recipient=recipient.e164,
-            message=message,
-            tag=notification_id,
-        )
+        result = _submit_to_sms_provider(transport, store, config, record,
+                                         recipient=recipient.e164, message=message)
     except Exception as exc:
         classification, code = _exception_classification(exc)
         if classification == "retryable":
@@ -610,13 +644,16 @@ def process_delivery_report(
         observed = canonical_time_key(
             str(data.get("receivedTimestamp") or event.get("eventTime") or utc_iso())
         )
-        created = repository.record_delivery(
-            event_id=event_id,
-            message_id=message_id,
-            status=status,
-            observed_at=observed,
-            detail_code=_delivery_detail_code(data, status),
-        )
+        with capture_tool(repository.append_tool_receipt, "azure.sms_delivery_report", "record_delivery_report",
+                          delivery_ref=hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:32]) as receipt:
+            created = repository.record_delivery(
+                event_id=event_id,
+                message_id=message_id,
+                status=status,
+                observed_at=observed,
+                detail_code=_delivery_detail_code(data, status),
+            )
+            receipt["status"] = ("delivered" if status == "Delivered" else "delivery_failed") if created else "duplicate"
         accepted += int(created)
         duplicates += int(not created)
     return {"accepted": accepted, "duplicates": duplicates, "ignored": ignored}

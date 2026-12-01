@@ -22,7 +22,7 @@ class ScanUploadMetadata(BaseModel):
     """Safe metadata for an optional supporting file.
 
     The binary file is not stored in the audit log and is not sent to an LLM or
-    multimodal model by this schema. When bytes_stored=True, storage_ref points
+    multimodal model by this schema. Historical storage_ref values pointed
     to a local guarded upload path outside the audit record.
     """
 

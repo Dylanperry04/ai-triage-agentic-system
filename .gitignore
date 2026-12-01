@@ -76,4 +76,5 @@ Thumbs.db
 data/processed/case_workflow_state.jsonl
 data/processed/supporting_uploads/
 data/processed/notifications.sqlite3*
+data/processed/tool_calls.jsonl
 data/cache/

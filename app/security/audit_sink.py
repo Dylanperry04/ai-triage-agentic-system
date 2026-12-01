@@ -29,6 +29,13 @@ class AuditSink(Protocol):
         ...
 
 
+def _safe_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    if record.get("record_kind") == "tool_call":
+        from app.notifications.tool_receipt import safe_receipt
+        return safe_receipt(record)
+    return redact_for_log(record)
+
+
 class LocalJsonlAuditSink:
     """Local/demo append-only JSONL sink. Redacts identifiers and asserts no raw
     identifier leaks before writing."""
@@ -36,7 +43,7 @@ class LocalJsonlAuditSink:
         self.path = path
 
     def write(self, record: Dict[str, Any]) -> bool:
-        safe = redact_for_log(record)
+        safe = _safe_record(record)
         assert_no_raw_identifiers(safe)  # final guard
         try:
             from app.storage.jsonl_io import append_jsonl
@@ -76,7 +83,7 @@ class EncryptedDurableAuditSink:
                     "patient-data mode (audit data must not be silently dropped)."
                 )
             return False  # fail closed
-        safe = redact_for_log(record)
+        safe = _safe_record(record)
         assert_no_raw_identifiers(safe)
         # Canonical query timestamp: server-side reads filter on timestamp_utc,
         # but workflow-state records natively carry updated_at_utc only. In Azure
@@ -210,7 +217,7 @@ class EncryptedDurableAuditSink:
             safe_records: List[Dict[str, Any]] = []
             for raw in raw_records:
                 record = _from_table_entity(dict(raw))
-                safe = redact_for_log(record)
+                safe = _safe_record(record)
                 assert_no_raw_identifiers(safe)
                 safe_records.append(safe)
             safe_records.sort(
@@ -225,7 +232,7 @@ class EncryptedDurableAuditSink:
         except AuditSinkReadError:
             raise
         except Exception as exc:
-            if patient_mode:
+            if patient_mode or record_kind == "tool_call":
                 raise AuditSinkReadError("Durable audit read failed.") from exc
             return []
 
@@ -274,6 +281,9 @@ def _as_table_entity(record: Dict[str, Any]) -> Dict[str, Any]:
         or record.get("timestamp_utc")
         or hashlib.sha256(seed).hexdigest()
     )
+    if partition == "tool_call":
+        from app.notifications.tool_receipt import receipt_row_key
+        row_key = receipt_row_key(record)
     entity.setdefault("PartitionKey", partition[:1024])
     entity.setdefault("RowKey", row_key[:1024])
     return entity

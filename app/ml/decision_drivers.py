@@ -4,6 +4,8 @@ import logging
 
 from app.config import settings
 from app.constants import DATASET_SOURCE, MODEL_INPUT_COLUMNS
+from app.notifications.tool_receipt import runtime_versions
+from app.security.tool_audit import observe_tool
 
 logger = logging.getLogger(__name__)
 METHOD = "catboost_pairwise_tree_shap_v1"
@@ -35,7 +37,13 @@ def saved_model_drivers(run):
         return None
 
     try:
-        return _catboost_drivers(snapshot, selected, model["mimic_acuity_probabilities"])
+        versions = {**runtime_versions("catboost", "scikit-learn", "numpy", "pandas"),
+                    "model_sha256": run["model_sha256"], "method": METHOD}
+        with observe_tool("catboost.decision_drivers", versions=versions) as receipt:
+            drivers = _catboost_drivers(snapshot, selected, model["mimic_acuity_probabilities"])
+            if not drivers:
+                receipt["reason_code"] = "no_attributable_drivers"
+            return drivers
     except Exception as exc:
         # A failed derivation cannot invalidate or change the saved advisory.
         logger.warning("Saved model drivers could not be verified (%s)", type(exc).__name__)

@@ -228,11 +228,12 @@ const REASSESS_FIELDS = [
   { key: "pain", label: "Pain", unit: "/10", min: 0, max: 10 },
 ];
 
-export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true }) {
+export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true, allowSupportingFiles = false }) {
   const [vals, setVals] = useState({});
   const [complaint, setComplaint] = useState("");
   const [context, setContext] = useState("");
   const [scanFiles, setScanFiles] = useState([]);
+  const completedUploads = useRef(new WeakMap());
   const supportingInput = useRef(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
@@ -279,7 +280,10 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
       if (scanFiles.length) {
         body.scan_uploads = [];
         for (const file of scanFiles) {
-          body.scan_uploads.push(await api.uploadSupportingScan(c.case_uid, file));
+          if (!completedUploads.current.has(file)) {
+            completedUploads.current.set(file, await api.uploadSupportingScan(c.case_uid, file));
+          }
+          body.scan_uploads.push(completedUploads.current.get(file));
         }
       }
       const r = await api.followupCase(c.case_uid, body);
@@ -349,9 +353,10 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
       <input aria-label="Updated complaint" value={complaint} maxLength={240} onChange={(e) => setComplaint(e.target.value)} placeholder="Only if the presenting complaint has changed" style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: "9px 11px", borderRadius: 9, border: `1px solid ${T.border}`, marginBottom: 10 }} />
       <Eyebrow style={{ marginBottom: 8 }}>Test results or supporting information (optional)</Eyebrow>
       <textarea aria-label="Test results or supporting information" value={context} maxLength={1000} onChange={(e) => setContext(e.target.value)} rows={2} placeholder="Record the result, units and time, or any other requested information" style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: 10, borderRadius: 9, border: `1px solid ${T.border}`, resize: "vertical", marginBottom: 10 }} />
-      <Eyebrow style={{ marginBottom: 8 }}>Supporting MRI / X-ray / document</Eyebrow>
+      {allowSupportingFiles && <>
+      <Eyebrow style={{ marginBottom: 8 }}>Supporting scan or report</Eyebrow>
       <div style={{ border: `1px dashed ${T.border}`, borderRadius: 10, padding: 12, marginBottom: 12, background: "#FAFBFB" }}>
-        <input ref={supportingInput} id={`supporting-upload-${c.case_uid}`} type="file" multiple accept="image/*,.dcm,.dicom,application/dicom,application/pdf" onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} style={{ display: "none" }} />
+        <input ref={supportingInput} id={`supporting-upload-${c.case_uid}`} type="file" multiple accept="image/jpeg,image/png,image/tiff,image/webp,image/bmp,.heic,.heif,.dcm,.dicom,application/dicom,application/pdf" onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} style={{ display: "none" }} />
         <button type="button" onClick={() => supportingInput.current?.click()} className="clickable" style={{ display: "inline-flex", alignItems: "center", gap: 8, fontFamily: T.font, fontSize: 13.5, fontWeight: 700, color: T.green700, background: T.surface, border: `1px solid ${T.border}`, borderRadius: 9, padding: "9px 13px" }}>
           <UploadCloud size={16} /> Upload scan or document
         </button>
@@ -370,6 +375,7 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
           </div>
         )}
       </div>
+      </>}
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <Btn kind="quiet" onClick={onClose}>Cancel</Btn>
         <Btn disabled={!filled || problems.length > 0 || busy} onClick={submit}>{busy ? (scanFiles.length ? "Uploading & reassessing…" : "Reassessing…") : "Save & reassess"}</Btn>
@@ -480,7 +486,7 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, awaitingAssessme
   );
 }
 
-export default function Triage({ cases, casesError, casesLoading = false, refresh, selectedUid, setSelectedUid, query, searchActive, searchBusy, toast, onDecision, permissions = [], canExplainAcuity, presentation, serverTotal, hasMore, onLoadMore, loadingMore, navigationGuard }) {
+export default function Triage({ cases, casesError, casesLoading = false, refresh, selectedUid, setSelectedUid, query, searchActive, searchBusy, toast, onDecision, permissions = [], canExplainAcuity, canAttachSupportingFiles, presentation, serverTotal, hasMore, onLoadMore, loadingMore, navigationGuard }) {
   const [assessments, setAssessments] = useState({});
   const [checklistState, setChecklistState] = useState({ dirty: false, hasChart: false });
   const [assessState, setAssessState] = useState({});
@@ -776,7 +782,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
           </div>
         </Modal>
       )}
-      {modal === "reassess" && sel && <ReassessModal key={sel.case_uid} c={detail?.case_uid === sel.case_uid ? detail : sel} allowVitals={!checklistState.hasChart || !permissions.includes("can_record_mts_checklist")} onClose={() => setModal(null)} onDone={onReassessDone} toast={toast} />}
+      {modal === "reassess" && sel && <ReassessModal key={sel.case_uid} c={detail?.case_uid === sel.case_uid ? detail : sel} allowVitals={!checklistState.hasChart || !permissions.includes("can_record_mts_checklist")} allowSupportingFiles={canAttachSupportingFiles} onClose={() => setModal(null)} onDone={onReassessDone} toast={toast} />}
     </div>
   );
 }

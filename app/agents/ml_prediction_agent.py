@@ -307,7 +307,20 @@ def run_ml_prediction(triage_input: TriageTimeInput) -> MLPredictionResult:
     """
     ds = triage_input.source_dataset
     if ds == "UHL_SYNTHETIC_TRIAGE_VITALS_ACUITY_FINAL_20260402":
-        return _run_uhl_prediction(triage_input)
+        from app.notifications.tool_receipt import runtime_versions
+        from app.security.tool_audit import observe_tool
+
+        versions = runtime_versions("catboost", "scikit-learn", "joblib", "numpy", "pandas")
+        with observe_tool("catboost.inference", versions=versions) as receipt:
+            result = _run_uhl_prediction(triage_input)
+            if result.prediction_available:
+                receipt["versions"].update(model=result.model_name, model_version=result.model_version,
+                                           model_sha256=settings.expected_model_sha256)
+            else:
+                receipt["status"] = "failed" if result.model_name == "uhl_model_error" else "unavailable"
+                receipt["reason_code"] = result.model_name
+                receipt["versions"]["expected_model_sha256"] = settings.expected_model_sha256
+            return result
     # Inactive compatibility seam for archived 22.4 unit tests and historic
     # records. The case resolver never serves this source in the UHL release.
     if ds == "MIMIC-IV-ED-Full-v2.2":

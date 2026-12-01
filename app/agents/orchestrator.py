@@ -27,6 +27,7 @@ from app.agents.safety_review_agent import run_safety_review
 from app.agents.ml_prediction_agent import run_ml_prediction
 from app.rules.manchester_engine import run_manchester_engine
 from app.rules.vitals import temperature_c
+from app.security.tool_audit import observe_tool
 
 
 def run_workflow(
@@ -62,17 +63,24 @@ def run_workflow(
     from app.schemas.mts import MTSChecklist
     from app.rules.mts_assessment import evaluate_mts_checklist
     checklist = MTSChecklist.model_validate(case.mts_checklist) if case.mts_checklist else None
-    mts_assessment = evaluate_mts_checklist(checklist, triage_input.chiefcomplaint)
+    with observe_tool("mts.checklist") as receipt:
+        mts_assessment = evaluate_mts_checklist(checklist, triage_input.chiefcomplaint)
+        receipt["versions"].update(rules=mts_assessment["catalog_version"],
+                                   catalog_sha256=mts_assessment["catalog_sha256"])
+        receipt["reason_code"] = mts_assessment["status"]
     mts_assessment["checklist_revision"] = case.mts_checklist_revision
     mts_assessment["observation_provenance"] = case.mts_observation_provenance
     mts_assessment["recording_metadata"] = case.mts_recording_metadata
     mts_assessment["recommendation_policy"] = "ml_with_vital_and_confirmed_mts_escalation_only"
 
     # ── Step 1: Data validation ───────────────────────────────────────────────
-    data_validation = run_data_validation_agent(triage_input)
+    with observe_tool("triage.validate") as receipt:
+        data_validation = run_data_validation_agent(triage_input)
+        receipt["reason_code"] = data_validation.validation_status
 
     # ── Step 2: Case summary (no LLM) ────────────────────────────────────────
-    case_summary = run_case_summary_agent(triage_input, data_validation)
+    with observe_tool("triage.summarise"):
+        case_summary = run_case_summary_agent(triage_input, data_validation)
 
     # The active UHL workflow uses the explicit source-based checklist. Keep
     # the legacy heuristic engine only for historical dataset compatibility.
@@ -90,10 +98,15 @@ def run_workflow(
             reason_codes=["MTS:" + finding for finding in mts_assessment["matched_discriminators"]],
             ruleset_id=mts_assessment["catalog_version"], requires_clinician_review=True)
     else:
-        decision = run_manchester_engine(triage_input)
+        with observe_tool("legacy.manchester") as receipt:
+            decision = run_manchester_engine(triage_input)
+            receipt["versions"]["rules"] = decision.ruleset_id
+            receipt["reason_code"] = decision.classification_status
 
     # ── Step 4: Safety review (deterministic) ─────────────────────────────────
-    safety_review = run_safety_review(triage_input)
+    with observe_tool("triage.safety_review") as receipt:
+        safety_review = run_safety_review(triage_input)
+        receipt["reason_code"] = "passed" if safety_review.is_safe_to_present else "safety_flags_present"
 
     # ── Step 5: ML risk prediction ────────────────────────────────────────────
     ml_prediction = run_ml_prediction(triage_input)
@@ -107,11 +120,12 @@ def run_workflow(
     final_acuity_assessment = FinalAcuityAssessment()
     vital_override_applied = False
     from app.rules.discriminators import evaluate_vital_discriminators, build_discriminator_evidence
-    evaluated_discriminators = evaluate_vital_discriminators(triage_input)
-    if triage_input.source_dataset == "UHL_SYNTHETIC_TRIAGE_VITALS_ACUITY_FINAL_20260402":
-        from app.rules.acuity_override import apply_acuity_override
+    from app.rules.acuity_override import OVERRIDE_RULE_VERSION, apply_acuity_override
+    if structured_pathway:
         ml_acuity = ml_prediction.predicted_mimic_acuity if ml_prediction.prediction_available else None
-        ov = apply_acuity_override(ml_acuity, triage_input)
+        with observe_tool("triage.vital_safety_checks", versions={"rules": OVERRIDE_RULE_VERSION}) as receipt:
+            ov = apply_acuity_override(ml_acuity, triage_input)
+            receipt["reason_code"] = "raised_urgency" if ov["override_applied"] else "urgency_unchanged"
         vital_override_applied = ov.get("override_applied", False)
         evaluated_discriminators = ov["evaluated_discriminators"]
         mts = ov.get("final_mts") or {}
@@ -131,6 +145,9 @@ def run_workflow(
             override_rule_version=ov.get("override_rule_version"),
             requires_clinician_review=True,
         )
+    else:
+        with observe_tool("triage.vital_safety_checks", versions={"rules": OVERRIDE_RULE_VERSION}):
+            evaluated_discriminators = evaluate_vital_discriminators(triage_input)
 
     # A positively identified discriminator supplies an urgency floor even
     # when still-higher findings remain unknown. Do not call an incomplete

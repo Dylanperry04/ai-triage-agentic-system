@@ -348,13 +348,13 @@ class TestScanMetadataRejectsBlankFilename:
         r = client.post(
             f"/cases/{cuid}/supporting-uploads",
             headers=headers,
-            files={"file": ("chest-xray.png", b"scan-bytes", "image/png")},
+            files={"file": ("chest-xray.png", b"\x89PNG\r\n\x1a\nscan-bytes", "image/png")},
         )
         assert r.status_code == 200
         payload = r.json()
         assert payload["filename"] == "chest-xray.png"
         assert payload["content_type"] == "image/png"
-        assert payload["size_bytes"] == len(b"scan-bytes")
+        assert payload["size_bytes"] == len(b"\x89PNG\r\n\x1a\nscan-bytes")
         assert payload["bytes_stored"] is True
         assert payload["analysis_status"] == "uploaded_pending_clinician_review"
         from app.config import settings

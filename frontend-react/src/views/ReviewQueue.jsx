@@ -5,6 +5,7 @@ import { Btn, Eyebrow, Modal, Pill, EmptyState, ErrorNote } from "../atoms.jsx";
 import { api, decisions } from "../api.js";
 import { isQueueRow } from "./Triage.jsx";
 import MTSReviewSummary from "../MTSReviewSummary.jsx";
+import SupportingFiles from "../SupportingFiles.jsx";
 
 const CLOSED = new Set(["discharged", "closed", "case_closed"]);
 const QUEUEISH = new Set(["new_unreviewed", "request_more_info", "", "reopened"]);
@@ -43,6 +44,8 @@ export default function ReviewQueue({ cases, casesError, refresh, decisionMap, t
   const canRequestInfo = permissions.has("can_request_information");
   const canRecordObservations = permissions.has("can_record_mts_checklist") && permissions.has("can_update_vitals");
   const canReviewEscalation = permissions.has("can_review_escalation");
+  const canViewSupportingFiles = session?.supporting_file_handoff_available &&
+    (roles.has("triage_nurse") || (roles.has("ed_doctor") && canReviewEscalation));
   const canResolveEscalation = permissions.has("can_resolve_escalation");
   const canClose = permissions.has("can_close_case") && senior;
   const canAct = canRequestInfo || canReviewEscalation || canResolveEscalation || canClose;
@@ -242,6 +245,8 @@ export default function ReviewQueue({ cases, casesError, refresh, decisionMap, t
             <summary>Latest test results or supporting information</summary>
             <p style={{ whiteSpace: "pre-wrap" }}>{open.workflow_state.supporting_information.note}</p>
           </details>}
+          {canViewSupportingFiles && (roles.has("triage_nurse") || activeEscalation(open)) &&
+            <SupportingFiles key={`${open.case_uid}:${open.workflow_state?.latest_workflow_run_id || ""}`} caseUid={open.case_uid} />}
           {canRecordObservations && onRecordObservations && !isClosed(open) && <Btn kind="quiet" style={{ marginTop: 10 }} onClick={() => onRecordObservations(open)}>Record observations or test results</Btn>}
           {open.workflow_state?.latest_system_acuity != null && <div style={{ fontSize: 12.5, color: T.slate, marginTop: 10 }}>Linked AI recommendation: <b>{acuityLabel(open.workflow_state.latest_system_acuity)} · {catOf(open.workflow_state.latest_system_acuity).name}</b></div>}
           {!open.workflow_state?.latest_workflow_run_id && canAct && <ErrorNote>This historical case has no exact workflow-run link. Record a new assessment before taking a new clinical action.</ErrorNote>}

@@ -337,12 +337,15 @@ export default function App() {
   const roleLabel = (session.display_roles || []).join(", ") || "No role";
   const canSearch = (session.permissions || []).includes("can_view_case");
   const canExplainAcuity = (session.permissions || []).includes("can_explain_case_acuity");
+  const canAttachSupportingFiles = session.supporting_file_handoff_available &&
+    (session.roles || []).includes("triage_nurse") &&
+    (session.permissions || []).includes("can_provide_requested_information");
   const presentation = Boolean(meta?.presentation_ui_mode);
   const searchActive = query.trim().length > 0;
 
   const view = (() => {
     switch (tab) {
-      case "triage": return <Triage cases={searchActive ? (searchResults || []) : (cases || [])} casesError={searchActive ? (searchError || casesError) : casesError} casesLoading={!searchActive && cases === null} refresh={refreshCases} selectedUid={selectedUid} setSelectedUid={selectTriageCase} query={query} searchActive={searchActive} searchBusy={searchBusy} toast={toast} onDecision={recordDecision} permissions={session.permissions || []} canExplainAcuity={canExplainAcuity} presentation={presentation} serverTotal={casesMeta?.total ?? (cases || []).length} hasMore={Boolean(casesMeta?.has_more)} onLoadMore={loadMoreCases} loadingMore={loadingMore} navigationGuard={triageNavigation} />;
+      case "triage": return <Triage cases={searchActive ? (searchResults || []) : (cases || [])} casesError={searchActive ? (searchError || casesError) : casesError} casesLoading={!searchActive && cases === null} refresh={refreshCases} selectedUid={selectedUid} setSelectedUid={selectTriageCase} query={query} searchActive={searchActive} searchBusy={searchBusy} toast={toast} onDecision={recordDecision} permissions={session.permissions || []} canExplainAcuity={canExplainAcuity} canAttachSupportingFiles={canAttachSupportingFiles} presentation={presentation} serverTotal={casesMeta?.total ?? (cases || []).length} hasMore={Boolean(casesMeta?.has_more)} onLoadMore={loadMoreCases} loadingMore={loadingMore} navigationGuard={triageNavigation} />;
       case "review": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
       case "escalations": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} escalationsOnly focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
       case "analytics": return <Analytics toast={toast} />;

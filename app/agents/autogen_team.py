@@ -268,7 +268,18 @@ def build_model_client(config: dict):
         family="unknown",
         structured_output=False,
     )
-    return AzureOpenAIChatCompletionClient(
+    from app.notifications.tool_receipt import runtime_versions
+    from app.security.tool_audit import observe_async_tool
+
+    versions = {**runtime_versions("openai", "autogen-core", "autogen-ext"),
+                "api_version": config["api_version"], "model": config["model"]}
+
+    class AuditedClient(AzureOpenAIChatCompletionClient):
+        async def create(self, *args, **kwargs):
+            async with observe_async_tool("azure_openai.chat_completion", versions=versions):
+                return await super().create(*args, **kwargs)
+
+    return AuditedClient(
         model=config["model"],
         azure_endpoint=config["endpoint"],
         azure_deployment=config["deployment"],

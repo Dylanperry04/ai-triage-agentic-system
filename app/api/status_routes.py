@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.api.auth_dependencies import requires
@@ -716,6 +716,36 @@ def system_demo_reset(
             dependencies=[Depends(requires(authz.PERM_VIEW_SECURITY_STATUS, "view_security_status"))])
 def security_status() -> Dict[str, Any]:
     return build_security_status()
+
+
+def _tool_calls_or_503(limit: int) -> dict:
+    from app.security.tool_audit import recent_tool_calls
+
+    try:
+        return recent_tool_calls(limit)
+    except Exception as exc:
+        raise HTTPException(503, "Tool-call audit could not be read.") from exc
+
+
+@router.get("/audit/tool-calls", dependencies=[Depends(requires(authz.PERM_VIEW_AUDIT_LOG, "view_tool_calls"))])
+def audit_tool_calls(response: Response, limit: int = Query(default=200, ge=1, le=5000)) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    return _tool_calls_or_503(limit)
+
+
+@router.get("/audit/tool-calls.jsonl",
+            dependencies=[Depends(requires(authz.PERM_VIEW_AUDIT_LOG, "export_tool_calls"))])
+def audit_tool_calls_jsonl(limit: int = Query(default=5000, ge=1, le=5000)) -> Response:
+    import orjson
+
+    result = _tool_calls_or_503(limit)
+    if result["notification_audit_status"] != "available" or result["receipt_write_failures_since_start"]:
+        raise HTTPException(503, "Tool-call audit has a storage gap. Check Audit Log before exporting.")
+    return Response(
+        b"".join(orjson.dumps(row, option=orjson.OPT_APPEND_NEWLINE) for row in result["tool_calls"]),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="tool_calls.jsonl"', "Cache-Control": "no-store"},
+    )
 
 
 @router.get("/audit/events",

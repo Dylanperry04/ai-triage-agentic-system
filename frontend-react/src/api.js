@@ -76,8 +76,8 @@ async function uploadFile(path, file) {
   }
   return payload;
 }
-async function downloadFile(path, fallbackFilename = "download.csv") {
-  const headers = { Accept: "text/csv" };
+async function downloadFile(path, fallbackFilename = "download.csv", mediaType = "text/csv") {
+  const headers = { Accept: mediaType };
   if (demoRole) headers["X-Demo-Role"] = demoRole;
   if (demoUser) headers["X-Demo-User"] = demoUser;
   const resp = await fetch(path, { method: "GET", headers, credentials: "same-origin" });
@@ -88,6 +88,14 @@ async function downloadFile(path, fallbackFilename = "download.csv") {
   const disposition = resp.headers.get("content-disposition") || "";
   const match = disposition.match(/filename\*?=(?:UTF-8''|\")?([^\";]+)/i);
   return { blob: await resp.blob(), filename: decodeURIComponent(match?.[1] || fallbackFilename) };
+}
+export function saveDownload({ blob, filename }) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const get = (p) => request("GET", p);
 const post = (p, b) => request("POST", p, b);
@@ -162,6 +170,11 @@ export const api = {
      scrolling a queue never creates review evidence or clinician attribution. */
   previewAssessment: (uid) => post(`/cases/${encodeURIComponent(uid)}/assessments?preview=true&prefer_saved=true`),
   uploadSupportingScan: (uid, file) => uploadFile(`/cases/${encodeURIComponent(uid)}/supporting-uploads`, file),
+  supportingFiles: (uid) => get(`/cases/${encodeURIComponent(uid)}/supporting-uploads`),
+  downloadSupportingFile: (uid, fileId) => downloadFile(
+    `/cases/${encodeURIComponent(uid)}/supporting-uploads/${encodeURIComponent(fileId)}`,
+    "supporting-file", "application/octet-stream"
+  ),
   /* Triage Nurse reassessment / requested-information response.
      body: { updated_vitals?, updated_complaint?, updated_context?, scan_uploads? }
      UHL model inputs use temperature in °F (convert from °C before calling).
@@ -179,6 +192,8 @@ export const api = {
   sweepOverdueVitals: () => post("/workflow/overdue-vitals/sweep?limit=50000"),
   acknowledgeOverdue: (uid) => post(`/cases/${encodeURIComponent(uid)}/vitals/acknowledge-overdue`),
   auditEvents: (limit = 300) => get(`/audit/events${qs({ limit })}`),
+  toolCalls: (limit = 200) => get(`/audit/tool-calls${qs({ limit })}`),
+  downloadToolCalls: () => downloadFile("/audit/tool-calls.jsonl", "tool_calls.jsonl", "application/x-ndjson"),
   auditRecords: (limit = 400) => get(`/audit/records${qs({ limit })}`),
   auditDashboard: (filters) => get(`/audit/dashboard${qs(filters)}`),
   downloadAuditJourney: (filters) => downloadFile(
