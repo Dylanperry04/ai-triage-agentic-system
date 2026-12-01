@@ -3,14 +3,29 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 from unittest.mock import patch
+from urllib.request import build_opener, ProxyHandler
 
 from app.agents import autogen_multi_agent_team
 from app.agents.recorded_explanation import recorded_decision_facts
 from app.api.case_routes import _multiagent_acuity_explanation_disabled
 from app.api.safe_dto import safe_recorded_explanation_response
+
+
+def check_local_readiness() -> dict:
+    """Verify the running backend through its read-only loopback endpoint."""
+    try:
+        port = int(os.environ.get("PORT") or "8000")
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/ready", timeout=35) as response:
+            ready = json.load(response)
+    except (OSError, ValueError) as error:
+        return {"status": "ERROR", "reason": type(error).__name__}
+    if not isinstance(ready, dict) or ready.get("ready") is not True:
+        return {"status": "ERROR", "reason": "app_not_ready"}
+    return {"status": "PASS"}
 
 
 async def probe() -> dict:
@@ -65,8 +80,15 @@ async def probe() -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    output = parser.parse_args().output
-    result = json.dumps(asyncio.run(probe()))
+    parser.add_argument("--check-runtime", action="store_true")
+    args = parser.parse_args()
+    runtime = check_local_readiness() if args.check_runtime else None
+    result = ({"status": "ERROR", "reason": "app_runtime_not_ready", "provider_error": None}
+              if runtime and runtime["status"] != "PASS" else asyncio.run(probe()))
+    if runtime:
+        result["runtime_readiness"] = runtime
+    result = json.dumps(result)
+    output = args.output
     if output:
         temporary = output.with_suffix(".tmp")
         temporary.write_text(result, encoding="utf-8")

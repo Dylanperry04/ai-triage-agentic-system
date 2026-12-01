@@ -823,12 +823,6 @@ jobs:
           done
           echo "verified=true" >> "$GITHUB_OUTPUT"
 
-      - name: Check the EDTRIAGE AutoGen provider
-        if: ${{ inputs.verify_autogen && steps.installed-evidence.outputs.verified == 'true' }}
-        shell: bash
-        continue-on-error: true
-        run: bash scripts/check_edtriage_autogen.sh
-
       - name: Verify matching web and Function build identities
         if: ${{ env.NOTIFICATION_SOURCE_PRESENT == 'true' && env.NOTIFICATION_FUNCTION_NAME != '' }}
         shell: bash
@@ -880,14 +874,6 @@ jobs:
           set -euo pipefail
           host="$(az webapp show --resource-group "${AZURE_RESOURCE_GROUP}" --name "${AZURE_WEBAPP_NAME}" --query defaultHostName --output tsv)"
           test -n "$host"
-          if [ "$INSTALLED_EVIDENCE_VERIFIED" = true ] && [ -z "${NOTIFICATION_FUNCTION_NAME}" ]; then
-            headers="$(curl --silent --show-error --max-time 20 --dump-header - --output /dev/null "https://${host}/health")" || headers=""
-            if grep -Eq '^HTTP/[^ ]+ 401([[:space:]]|$)' <<< "$headers" && \
-                grep -iF "WWW-Authenticate: Bearer realm=\"${host}\"" <<< "$headers" | grep -q 'authorization_uri="https://login.windows.net/'; then
-              echo "::warning::Installed files verified. Microsoft Entra sign-in is required for application smoke tests."
-              exit 0
-            fi
-          fi
           if [ "${NOTIFICATION_SOURCE_PRESENT}" = true ]; then
             args=(
               --base-url "https://${host}"
@@ -900,6 +886,8 @@ jobs:
             )
             if [ -n "${NOTIFICATION_FUNCTION_NAME}" ]; then
               args+=(--require-notification-worker)
+            elif [ "$INSTALLED_EVIDENCE_VERIFIED" = true ]; then
+              args+=(--allow-entra-sign-in)
             fi
             if [ -f app/rules/mts_catalog.py ]; then
               args+=(--check-mts)
@@ -920,6 +908,12 @@ jobs:
               sleep 10
             done
           fi
+
+      - name: Check the EDTRIAGE AutoGen provider
+        if: ${{ inputs.verify_autogen && steps.installed-evidence.outputs.verified == 'true' }}
+        shell: bash
+        continue-on-error: true
+        run: bash scripts/check_edtriage_autogen.sh
 
   verify-autogen-only:
     name: Verify the running EDTRIAGE AutoGen provider

@@ -79,6 +79,49 @@ def _responses(*, heartbeat=True):
     }
 
 
+def test_smoke_recognises_verified_entra_challenge_after_cold_start(monkeypatch, capsys):
+    health = _Response(status=401)
+    health.headers["WWW-Authenticate"] = (
+        'Bearer realm="edtriage.test.invalid" authorization_uri="https://login.windows.net/tenant/oauth2/authorize" '
+        'resource_id="application-id"'
+    )
+    attempts = iter([azure_smoke_test.requests.Timeout(), health])
+
+    def get(url, **kwargs):
+        assert url == "https://edtriage.test.invalid/health"
+        assert kwargs["allow_redirects"] is False
+        outcome = next(attempts)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    session = _Session({})
+    monkeypatch.setattr(session, "get", get)
+    monkeypatch.setattr(azure_smoke_test.requests, "Session", lambda: session)
+    assert azure_smoke_test.main([
+        "--base-url", "https://edtriage.test.invalid", "--allow-entra-sign-in", "--attempts", "2", "--retry-seconds", "0"
+    ]) == 0
+    status = capsys.readouterr().out
+    assert '"attempt": 2' in status
+    assert '"status": "ENTRA_SIGN_IN_REQUIRED"' in status
+    assert '"authenticated_app_checks": false' in status
+
+
+@pytest.mark.parametrize("realm, auth_host", [
+    ("other.test.invalid", "login.windows.net"), ("edtriage.test.invalid", "login.windows.net.test.invalid"),
+])
+def test_smoke_rejects_an_unrelated_401_even_when_entra_is_expected(monkeypatch, realm, auth_host):
+    health = _Response(status=401)
+    health.headers["WWW-Authenticate"] = (
+        f'Bearer realm="{realm}", authorization_uri="https://{auth_host}/tenant/oauth2/authorize"'
+    )
+    monkeypatch.setattr(azure_smoke_test.requests, "Session", lambda: _Session({"/health": health, "/": health}))
+    with pytest.raises(RuntimeError, match="/ returned HTTP 401"):
+        azure_smoke_test._attempt(base_url="https://edtriage.test.invalid", timeout=1, demo_role="",
+                                  expected_build_id="", check_notifications=False, require_notification_worker=False,
+                                  allow_entra_sign_in=True)
+
+
 @pytest.mark.parametrize("bad", [None, "stale_catalog", "fabricated_accuracy"])
 def test_mts_smoke_checks_catalog_and_unevaluated_references(monkeypatch, bad):
     from app.rules.mts_catalog import catalog_payload, catalog_hash

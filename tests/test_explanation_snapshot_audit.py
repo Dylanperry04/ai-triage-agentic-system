@@ -191,6 +191,24 @@ def test_cloud_policy_stops_autogen_before_loading_credentials(monkeypatch):
     assert result == {"status": "DISABLED", "reason": "cloud_egress_blocked"}
 
 
+@pytest.mark.parametrize("payload, expected", [
+    (b'{"ready": true}', {"status": "PASS"}),
+    (b'{"ready": false}', {"status": "ERROR", "reason": "app_not_ready"}),
+])
+def test_edtriage_provider_probe_checks_the_running_backend(monkeypatch, payload, expected):
+    from io import BytesIO
+    from scripts import verify_decision_explanation
+
+    def open_readiness(url, *, timeout):
+        assert url == "http://127.0.0.1:8085/ready"
+        assert timeout > 0
+        return BytesIO(payload)
+
+    monkeypatch.setenv("PORT", "8085")
+    monkeypatch.setattr(verify_decision_explanation, "build_opener", lambda *_: SimpleNamespace(open=open_readiness))
+    assert verify_decision_explanation.check_local_readiness() == expected
+
+
 @pytest.mark.parametrize("rows", [[],
     [{"case_uid": "case-b", "workflow_run_id": "old-run", "explanation_evidence": {"case_uid": "case-b"}}],
     [{"case_uid": "case-a", "workflow_run_id": "old-run"}],

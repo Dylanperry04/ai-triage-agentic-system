@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -22,6 +24,26 @@ COHORT_COUNTS = {"demo_100": (100, 100), "demo_balanced_100": (100, 100), "full"
 EXPECTED_BALANCED_COHORT_SHA256 = "d98aba58c658662e0c6c5975c99ecd3c8340e5f630adf882eb31af37b144a2c0"
 EXPECTED_DEMO_COHORT_SHA256 = "1fb5aad5fec098da3335065f7932da6e832104988b579d4c991209e5e561f691"
 EXPECTED_DEMO_ACUITY_COUNTS = {"1": 1, "2": 59, "3": 27, "4": 8, "5": 5}
+
+
+def _entra_sign_in_required(response: requests.Response, base_url: str) -> bool:
+    if response.status_code != 401:
+        return False
+    scheme, _, parameters = response.headers.get("WWW-Authenticate", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    # App Service separates these quoted parameters with spaces, while
+    # standard authentication challenges may use commas.
+    pairs = re.findall(r'(?:^|[\s,]+)([a-zA-Z][a-zA-Z_0-9]*)="([^"]*)"', parameters)
+    challenge = {name.lower(): value for name, value in pairs}
+    if len(pairs) != len(challenge):
+        return False
+    target = urlsplit(base_url)
+    authority = urlsplit(challenge.get("authorization_uri") or "")
+    return bool(target.scheme == "https" and target.hostname
+                and challenge.get("realm") == target.hostname
+                and authority.scheme == "https" and authority.hostname == "login.windows.net"
+                and authority.path.strip("/"))
 
 
 def _request(
@@ -74,6 +96,7 @@ def _attempt(
     check_assistant: bool = False,
     check_mts: bool = False,
     case_cohort: str = "demo_100",
+    allow_entra_sign_in: bool = False,
 ) -> dict[str, Any]:
     expected_source_rows, expected_model_rows = COHORT_COUNTS[case_cohort]
     session = requests.Session()
@@ -81,6 +104,11 @@ def _attempt(
         session.headers.update(
             {"X-Demo-Role": demo_role, "X-Demo-User": "deployment-smoke"}
         )
+    if allow_entra_sign_in and not require_notification_worker:
+        health_check = session.get(base_url + "/health", timeout=timeout, allow_redirects=False)
+        if _entra_sign_in_required(health_check, base_url):
+            return {"status": "ENTRA_SIGN_IN_REQUIRED", "checks": {"/health": 401},
+                    "authenticated_app_checks": False}
 
     checks: dict[str, int] = {}
     payloads: dict[str, Any] = {}
@@ -222,6 +250,8 @@ def main(argv=None) -> int:
     parser.add_argument("--require-notification-worker", action="store_true")
     parser.add_argument("--check-assistant", action="store_true")
     parser.add_argument("--check-mts", action="store_true")
+    parser.add_argument("--allow-entra-sign-in", action="store_true",
+                        help="Recognise an Entra sign-in challenge after verifying the installed package.")
     parser.add_argument("--cohort", choices=tuple(COHORT_COUNTS), default="demo_100")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--attempts", type=int, default=30)
@@ -248,10 +278,13 @@ def main(argv=None) -> int:
                 check_assistant=args.check_assistant,
                 check_mts=args.check_mts,
                 case_cohort=args.cohort,
+                allow_entra_sign_in=args.allow_entra_sign_in,
             )
             result["attempt"] = attempt
             result["base_url"] = base_url
             print(json.dumps(result, indent=2, sort_keys=True))
+            if result["status"] == "ENTRA_SIGN_IN_REQUIRED":
+                print("::warning::Installed files verified. Microsoft Entra sign-in is required for application smoke tests.")
             return 0
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
