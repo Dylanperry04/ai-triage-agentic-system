@@ -28,16 +28,9 @@ describe("navForSession — role-scoped navigation matches the backend matrix", 
     expect(items).not.toContain("itd");
   });
 
-  it("ED nurse: observations queue only", () => {
-    expect(nav("ed_nurse")).toEqual(["triage"]);
-  });
-
-  it("researcher: aggregate evidence only — never the live patient queue", () => {
-    const items = nav("researcher");
-    expect(items).toContain("model");
-    expect(items).not.toContain("triage");
-    expect(items).not.toContain("review");
-    expect(items).not.toContain("audit");
+  it("the retired nursing and researcher roles have no workspace", () => {
+    expect(nav("ed_nurse")).toEqual([]);
+    expect(nav("researcher")).toEqual([]);
   });
 
   it("ITD (security_admin): the only role with the ITD console, plus health", () => {
@@ -55,7 +48,7 @@ describe("navForSession — role-scoped navigation matches the backend matrix", 
   });
 
   it("ITD is gated on BOTH the tab and can_ask_chatbot, so clinical roles never see it", () => {
-    for (const role of ["ed_nurse", "triage_nurse", "ed_doctor"]) {
+    for (const role of ["triage_nurse", "ed_doctor"]) {
       expect(nav(role)).not.toContain("itd");
       expect(roles[role].permissions).not.toContain("can_ask_chatbot");
     }

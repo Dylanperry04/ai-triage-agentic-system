@@ -93,21 +93,17 @@ The existing deterministic vital-sign override can still escalate further.
 
 ## Clinical workflow and roles
 
-The active ED workflow is `ED Nurse -> Triage Nurse + AI -> ED Doctor when
-escalated`:
+- **Triage Nurse** records the flowchart answers, initial and repeat observations,
+  and requested test results. The nurse records acuity and escalates when needed.
+- **ED Consultants** open the Escalations workspace for senior decisions and
+  can request information, resolve escalations, and record disposition. The
+  existing `ed_doctor` role ID remains compatible with Entra assignments.
+- **ITD** and **Governance Auditor** cover system and oversight work.
 
-- **ED Nurse** records and repeats observations and supplies requested
-  information. This role cannot accept/override acuity or resolve escalation.
-- **Triage Nurse** runs/reviews the assessment, accepts or overrides the AI
-  recommendation, requests information, and escalates to the ED Doctor.
-- **ED Doctor** is the final escalation authority and can request information,
-  confirm/change final acuity, and resolve the escalation. Routine vitals are
-  not part of this role.
-- **ITD/security administrator**, **Researcher**, and **Governance Auditor**
-  retain their system, analysis, and read-only oversight responsibilities.
-
-`clinical_supervisor` is not assignable to new users or actions. Historical
-audit rows that contain that retired role remain readable as immutable history.
+The role selector's staff names are unverified profiles. Organisation sign-in
+uses the authenticated identity and assigned role. Historical records retain the
+original actor roles. Outstanding nursing observation alerts route to the Triage
+Nurse.
 
 ## Run locally
 

@@ -204,6 +204,25 @@ describe("asynchronous patient/run isolation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Explain this decision" }));
     expect(await screen.findByText("Current patient explanation")).toBeTruthy();
   });
+
+  it("shows each pending discriminator and distinguishes repeat checks", async () => {
+    api.multiagentExplainCase.mockResolvedValue({
+      status: "PASS", workflow_run_id: "run-a", explanation_source: "recorded_evidence",
+      generation_status: "ERROR", final_explanation: "MTS checklist pending input for 2 discriminators.",
+      mts_checklist_summary: { state: "pending_input", pending_discriminators: [
+        { id: "airway_compromise", label: "Airway compromise", state: "not_recorded" },
+        { id: "low_spo2", label: "Low SpO2", state: "repeat_pending" },
+      ] },
+    });
+    render(<MultiAgentExplanation caseUid="a" assessmentKey="run-a" canExplain toast={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Explain this decision" }));
+    expect(await screen.findByText("MTS checklist pending input for 2 discriminators.")).toBeTruthy();
+    const list = screen.getByText("2 discriminators awaiting input").closest("details");
+    expect(list.open).toBe(true);
+    expect(within(list).getByText("Airway compromise")).toBeTruthy();
+    expect(within(list).getByText("Low SpO2 · Repeat check pending")).toBeTruthy();
+    expect(screen.queryByText(/clinician review is required/i)).toBeNull();
+  });
   it("invalidates an explanation when the same patient is reassessed", async () => {
     const old = deferred();
     api.multiagentExplainCase.mockReturnValueOnce(old.promise);

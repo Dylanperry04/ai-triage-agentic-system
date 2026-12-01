@@ -22,7 +22,7 @@ export function navForSession(session) {
   const perms = new Set(session?.permissions || []);
   const roles = new Set(session?.roles || []);
   const items = [];
-  if (tabs.has("triage_review") && (roles.has("ed_nurse") || roles.has("triage_nurse") || roles.has("security_admin"))) items.push("triage");
+  if (tabs.has("triage_review") && (roles.has("triage_nurse") || roles.has("security_admin"))) items.push("triage");
   if (tabs.has("review_queue") && (roles.has("triage_nurse") || roles.has("ed_doctor") || roles.has("security_admin"))) items.push("review");
   if (tabs.has("review_queue") && (roles.has("ed_doctor") || roles.has("security_admin"))) items.push("escalations");
   if (tabs.has("audit_dashboard")) items.push("analytics", "audit");
@@ -36,7 +36,6 @@ export function Sidebar({ session, tab, setTab, collapsed, setCollapsed, present
   const items = navForSession(session);
   const roles = new Set(session?.roles || []);
   const labelFor = (key) => {
-    if (key === "triage" && roles.has("ed_nurse") && !roles.has("security_admin")) return "Observations Queue";
     if (key === "escalations" && roles.has("ed_doctor") && !roles.has("security_admin")) return "Escalated Cases";
     return NAV[key].label;
   };

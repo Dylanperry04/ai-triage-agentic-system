@@ -61,7 +61,7 @@ def test_noop_and_explicit_repeat_have_different_history(client):
 def test_damaged_evidence_cannot_be_reported_as_zero(client, payload):
     from app.config import settings
     (settings.processed_dir / "mts_references.jsonl").write_bytes(payload)
-    response = client.get("/research/mts/evaluation", headers=headers("researcher"))
+    response = client.get("/research/mts/evaluation", headers=headers("governance_auditor"))
     assert response.status_code == 503
     assert response.json()["code"] == "research_evidence_integrity_error"
 
@@ -175,7 +175,7 @@ def test_semantically_damaged_reference_blocks_metrics(client, labels):
     append_record("mts_reference", {"case_uid": uid(), "workflow_run_id": "software-fixture",
         "reference_flowchart": "chest_pain", "reference_category": 3,
         "reference_method": "independent_clinician_review", "reference_discriminators": labels})
-    assert client.get("/research/mts/evaluation", headers=headers("researcher")).status_code == 503
+    assert client.get("/research/mts/evaluation", headers=headers("governance_auditor")).status_code == 503
 
 
 @pytest.mark.parametrize("field,value", [("reference_flowchart", []), ("case_uid", ["invalid"])])
@@ -185,6 +185,6 @@ def test_wrong_evidence_types_have_explicit_integrity_response(client, field, va
         "reference_category": 3, "reference_method": "independent_clinician_review"}
     row[field] = value
     append_record("mts_reference", row)
-    response = client.get("/research/mts/evaluation", headers=headers("researcher"))
+    response = client.get("/research/mts/evaluation", headers=headers("governance_auditor"))
     assert response.status_code == 503
     assert response.json()["code"] == "research_evidence_integrity_error"

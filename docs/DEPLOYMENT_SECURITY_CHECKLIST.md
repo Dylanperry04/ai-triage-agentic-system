@@ -14,9 +14,9 @@ identity team; **Both** = app integrates with an IT-provided capability.
       App Service built-in auth), injecting `X-MS-CLIENT-PRINCIPAL`.
 - [ ] **IT** — MFA enforced for all users of the app.
 - [ ] **IT** — Conditional Access policy (managed/compliant device, location).
-- [ ] **IT** — Entra groups created and mapped to roles: `ed-nurses`,
-      `triage-nurses`, `ed-doctors`, `researchers`, `security-admins`,
-      `governance-auditors`.
+- [ ] **IT** — Entra groups created and mapped to roles via `triage-nurses`,
+      `ed-consultants`, `security-admins`, and `governance-auditors`.
+      Existing `ed-doctors` assignments also map to ED Consultant.
 - [ ] **App** — `DEFAULT_GROUP_ROLE_MAP` matches the agreed Entra group names.
 - [ ] **App** — `TRUSTED_AUTH_PROXY=true` set (only after Entra auth confirmed in front).
 - [ ] **App** — `AUTH_PROVIDER` set to a non-demo value; demo role-switcher disabled.
@@ -120,7 +120,5 @@ public-data demo mode.
 - [ ] **Both** - Verify the 210-minute vitals clock uses the latest persisted
       `last_vitals_checked_at` / `last_vitals_updated_at` and that acknowledgement
       suppresses duplicate alerts until vitals change.
-- [ ] **App/IT** - Workflow queue access is granted by
-      `can_view_workflow_queue`, not generic case-view permission. Researchers
-      must not receive operational clinical worklist access unless governance
-      explicitly approves a new role.
+- [ ] **App/IT** - Verify operational access using assignments that grant
+      `can_view_workflow_queue`. Verify retired role claims grant no permissions.

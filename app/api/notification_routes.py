@@ -7,7 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.auth_dependencies import requires
 from app.notifications.config import NotificationSettings
-from app.notifications.models import parse_utc, stable_id, utc_iso, utc_now
+from app.notifications.models import (
+    LEGACY_OBSERVATION_TARGET_ROLE, OBSERVATION_TARGET_ROLE, current_notification_target,
+    parse_utc, stable_id, utc_iso, utc_now,
+)
 from app.notifications.repository import get_notification_repository
 from app.security import authz
 from app.security.identity import AuthContext
@@ -25,7 +28,7 @@ def _reader_id(ctx: AuthContext) -> str:
 def _require_notification_access(record: Any, ctx: AuthContext) -> str:
     """Enforce the same role/person boundary for every notification path."""
     roles = set(getattr(ctx, "roles", []) or [])
-    if record.target_role not in roles:
+    if current_notification_target(record.target_role) not in roles:
         raise HTTPException(
             status_code=403,
             detail="notification is assigned to a different role",
@@ -65,14 +68,18 @@ def list_notifications(
 ) -> dict[str, Any]:
     settings = NotificationSettings.from_env()
     repository = get_notification_repository(settings)
+    roles = set(ctx.roles)
+    if OBSERVATION_TARGET_ROLE in roles:
+        # Active alerts from before the nursing handoff retain their IDs and read history.
+        roles.add(LEGACY_OBSERVATION_TARGET_ROLE)
     rows = repository.list_notifications(
-        roles=getattr(ctx, "roles", []) or [],
+        roles=roles,
         user_id=_reader_id(ctx),
         limit=limit,
         offset=offset,
     )
     total = repository.count_notifications(
-        roles=getattr(ctx, "roles", []) or [], user_id=_reader_id(ctx)
+        roles=roles, user_id=_reader_id(ctx)
     )
     output = []
     for row in rows:

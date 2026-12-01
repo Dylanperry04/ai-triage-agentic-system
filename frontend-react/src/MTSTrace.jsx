@@ -1,13 +1,14 @@
 import React from "react";
 import { T, acuityLabel } from "./theme.js";
+import PendingDiscriminators, { mtsStatusLabel } from "./MTSChecklistStatus.jsx";
 
-export default function MTSTrace({ trace }) {
+export default function MTSTrace({ trace, checklistSummary }) {
   if (!trace?.catalog_version) return null;
   return <details style={{ marginTop: 12, fontSize: 12.5, lineHeight: 1.5 }}>
     <summary style={{ cursor: "pointer", fontWeight: 700 }}>MTS decision evidence{trace.selected_flowchart ? ` · ${trace.selected_flowchart.label || trace.selected_flowchart.name}` : " · checklist pending"}</summary>
-    <p>{trace.priority != null ? `Research MTS comparison: ${acuityLabel(trace.priority)}.` : `MTS comparison incomplete: ${String(trace.status || "").replaceAll("_", " ")}.`} Clinical validation remains outstanding.</p>
+    <p>{trace.priority != null ? `Research MTS comparison: ${acuityLabel(trace.priority)}.` : `${mtsStatusLabel(checklistSummary)}.`} Clinical validation remains outstanding.</p>
     {!trace.assessment_complete && trace.earliest_known_match && <p>Earliest known match: {trace.executed_rules?.find(rule => rule.id === trace.earliest_known_match)?.label || trace.earliest_known_match.replaceAll("_", " ")}.</p>}
-    {!!trace.conflicting_observations?.length && <p>Conflicting measurements and clinical findings require review: {trace.conflicting_observations.join(", ")}.</p>}
+    <PendingDiscriminators summary={checklistSummary} />
     <p>Complaint: {trace.presenting_complaint || "Not recorded"}. Chart proposal: {trace.flowchart_proposal?.flowchart_id || "No unambiguous mapping"}. Selected chart: {trace.selected_flowchart?.label || trace.selected_flowchart?.name || "Not confirmed"}.</p>
     {trace.selected_flowchart?.selection_reason && <p>Selection reason: {trace.selected_flowchart.selection_reason}</p>}
     <div>Source: {trace.source?.title}, edition {trace.source?.edition}, p. {trace.selected_flowchart?.source_page || "—"}. Version: {trace.catalog_version}.</div>

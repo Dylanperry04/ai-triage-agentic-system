@@ -60,25 +60,18 @@ the app is configured to refuse (fail closed) in patient-data mode.
   only (`AUTH_PROVIDER=demo`), and is disabled in patient-data mode.
 
 ### 2.2 App-level RBAC (`app/security/authz.py`)
-Six active roles use explicit, least-privilege capabilities:
+Four active roles use explicit, least-privilege capabilities:
 
 | Role | Clinical/system responsibility | Principal permissions |
 |---|---|---|
-| `ed_nurse` | Record and repeat observations; provide requested information | `can_record_vitals`, `can_update_vitals`, `can_provide_requested_information`, `can_acknowledge_overdue_vitals` |
-| `triage_nurse` | Run/review AI-supported triage and make the initial triage decision | `can_run_triage_assessment`, `can_review_ai_prediction`, `can_accept_acuity`, `can_override_acuity`, `can_request_information`, `can_escalate_case` |
-| `ed_doctor` | Final escalation review and ordinary patient disposition | `can_review_escalation`, `can_resolve_escalation`, `can_request_information`, `can_close_case`, plus read-only model evidence |
-| `researcher` | De-identified research/model analysis | `can_view_model_performance`, `can_export_deidentified` |
+| `triage_nurse` | Record and repeat observations, provide requested results, and make the initial triage decision | `can_record_mts_checklist`, `can_update_vitals`, `can_provide_requested_information`, `can_acknowledge_overdue_vitals`, `can_run_triage_assessment`, `can_accept_acuity`, `can_override_acuity`, `can_escalate_case` |
+| `ed_doctor` (ED Consultant) | Final escalation review and patient disposition | `can_review_escalation`, `can_resolve_escalation`, `can_request_information`, `can_close_case`, plus read-only model evidence |
 | `security_admin` (ITD) | Controlled system/security/audit administration in this demo | all explicit application capabilities, including retraining-data export |
 | `governance_auditor` | Read-only governance oversight | audit, workflow-history, and model-evidence viewing only |
 
-The ED Nurse cannot accept/override acuity or resolve escalation. The Triage
-Nurse and ED Doctor cannot record routine observations. The ED Doctor is the
-final clinical escalation authority. The retired supervisor value is retained
-only as readable historical audit data; it cannot be assigned to a new user or
-used for a new action.
-
-The ITD free-text assistant is unavailable to clinical roles. A researcher can
-export de-identified research outputs only and cannot submit clinical actions.
+The ED Consultant is the final escalation authority. Historical `ed_nurse`,
+`researcher` and `clinical_supervisor` values remain in audit history. Access
+requires an active assignment. The ITD free-text assistant is reserved for ITD.
 The exact permission and visible-tab sets are defined once in `authz.py` and are
 verified against the packaged frontend role fixture by automated tests.
 

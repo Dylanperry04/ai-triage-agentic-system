@@ -5,13 +5,14 @@ case-level reminder means time since any measured vital update, not proof of a
 complete set; per-reading timestamps retain the unmeasured items' age.
 """
 from app.security.identity import clinical_attribution_role
+from app.security.authz import PERM_RECORD_MTS_CHECKLIST
 
 CORE_MEASUREMENTS = ("heartrate", "resprate", "o2sat", "sbp", "dbp", "temperature", "pain")
 
 
 def observation_transition(previous, *, ctx, now, assessed_measurements, answered=True):
     fields = sorted(set(assessed_measurements) & set(CORE_MEASUREMENTS))
-    role = clinical_attribution_role(ctx)
+    role = clinical_attribution_role(ctx, PERM_RECORD_MTS_CHECKLIST)
     provenance = dict(previous.get("observation_provenance") or {})
     for field in fields:
         provenance[field] = {"origin": "clinician_entered", "observed_at": now,

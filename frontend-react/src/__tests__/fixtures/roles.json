@@ -1,38 +1,22 @@
 {
-  "ed_nurse": {
-    "roles": [
-      "ed_nurse"
-    ],
-    "permissions": [
-      "can_acknowledge_overdue_vitals",
-      "can_provide_requested_information",
-      "can_record_mts_checklist",
-      "can_record_vitals",
-      "can_update_vitals",
-      "can_view_case",
-      "can_view_clinical_content",
-      "can_view_workflow_queue"
-    ],
-    "visible_tabs": [
-      "maintainability",
-      "review_queue",
-      "triage_review"
-    ]
-  },
   "triage_nurse": {
     "roles": [
       "triage_nurse"
     ],
     "permissions": [
       "can_accept_acuity",
+      "can_acknowledge_overdue_vitals",
       "can_escalate_case",
       "can_explain_case_acuity",
       "can_override_acuity",
+      "can_provide_requested_information",
       "can_record_mts_checklist",
       "can_record_mts_reference",
+      "can_record_vitals",
       "can_request_information",
       "can_review_ai_prediction",
       "can_run_triage_assessment",
+      "can_update_vitals",
       "can_view_case",
       "can_view_clinical_content",
       "can_view_workflow_queue"
@@ -67,21 +51,6 @@
       "model_performance",
       "review_queue",
       "triage_review"
-    ]
-  },
-  "researcher": {
-    "roles": [
-      "researcher"
-    ],
-    "permissions": [
-      "can_export_deidentified",
-      "can_view_case",
-      "can_view_model_performance"
-    ],
-    "visible_tabs": [
-      "explainability",
-      "maintainability",
-      "model_performance"
     ]
   },
   "security_admin": {

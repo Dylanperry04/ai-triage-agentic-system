@@ -116,7 +116,10 @@ class TestRBAC:
         assert authz.can_override_acuity(ctx)
         assert authz.can_request_information(ctx)
         assert authz.can_escalate_case(ctx)
-        assert not authz.can_update_vitals(ctx)
+        assert authz.can_record_vitals(ctx)
+        assert authz.can_update_vitals(ctx)
+        assert authz.can_provide_requested_information(ctx)
+        assert authz.can_acknowledge_overdue_vitals(ctx)
         assert authz.can_view_workflow_queue(ctx)
         assert authz.can_view_clinical_content(ctx)   # needs evidence to review
         assert not authz.can_ask_chatbot(ctx)
@@ -132,29 +135,13 @@ class TestRBAC:
         assert "cost_runtime" not in tabs
         assert "system_status" not in tabs
 
-    def test_ed_nurse_is_observation_only(self):
-        ctx = AuthContext(authenticated=True, user_id="edn", roles=[ROLE_ED_NURSE])
-        assert authz.can_record_vitals(ctx)
-        assert authz.can_update_vitals(ctx)
-        assert authz.can_provide_requested_information(ctx)
-        assert authz.can_acknowledge_overdue_vitals(ctx)
-        assert not authz.can_run_assessment(ctx)
-        assert not authz.can_accept_acuity(ctx)
-        assert not authz.can_override_acuity(ctx)
-        assert not authz.can_resolve_escalation(ctx)
-
-    def test_researcher_export_is_deidentified_only(self):
-        ctx = AuthContext(authenticated=True, user_id="r", roles=[ROLE_RESEARCHER])
-        assert authz.can_export_deidentified(ctx)
-        assert not authz.can_export_identifiable(ctx)   # never identifiable
-        assert not authz.can_accept_acuity(ctx)
-        assert not authz.can_view_workflow_queue(ctx)
-        assert not authz.can_view_clinical_content(ctx)  # de-identified view only
-        assert not authz.can_view_audit_log(ctx)
-        assert "audit_dashboard" not in authz.visible_tabs_for(ctx)
-        assert "model_performance" in authz.visible_tabs_for(ctx)
-        assert "cost_runtime" not in authz.visible_tabs_for(ctx)
-        assert "followup_comparison" not in authz.visible_tabs_for(ctx)
+    @pytest.mark.parametrize("role, group", [(ROLE_ED_NURSE, "ed-nurses"), (ROLE_RESEARCHER, "researchers")])
+    def test_retired_roles_cannot_grant_access(self, role, group):
+        assert map_groups_to_roles([group, role]) == []
+        assert map_groups_to_roles([group], {group: role}) == []
+        ctx = AuthContext(authenticated=True, user_id="retired-role-user", roles=[role])
+        assert authz.permissions_for(ctx) == set()
+        assert authz.visible_tabs_for(ctx) == []
 
     def test_trusted_security_admin_requires_a_separate_clinical_role(self):
         ctx = AuthContext(

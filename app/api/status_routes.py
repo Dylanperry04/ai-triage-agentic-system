@@ -41,9 +41,11 @@ _PATIENT_CLINICAL_INTENTS = {
 
 _ROLE_ALIASES = {
     "ed nurse": "ed_nurse",
-    "nurse taking observations": "ed_nurse",
+    "nurse taking observations": "triage_nurse",
     "triage nurse": "triage_nurse",
     "ed doctor": "ed_doctor",
+    "ed consultant": "ed_doctor",
+    "consultant": "ed_doctor",
     "doctor": "ed_doctor",
     "researcher": "researcher",
     "security administrator": "security_admin",
@@ -120,6 +122,8 @@ def _role_permission_answer(lower: str) -> str | None:
     asks_capability = any(term in lower for term in (
         "can ", "does ", "permission", "allowed", "able to", "what can",
     ))
+    if role and role not in authz.ROLE_PERMISSIONS and asks_capability:
+        return f"{authz.role_display_name(role)} is a historical role. Current accounts use the active role assignments."
     if permission and ("who" in lower or "which role" in lower) and role is None:
         permitted = [
             authz.ROLE_DISPLAY_NAMES[name]
@@ -192,7 +196,7 @@ def _system_information_answer(lower: str, config: Dict[str, Any]) -> str | None
                 _PERMISSION_LABELS.get(permission, permission.replace("can_", "").replace("_", " "))
                 for permission in sorted(authz.ROLE_PERMISSIONS[role])
             )
-            for role in authz.ROLE_DISPLAY_NAMES
+            for role in authz.ROLE_PERMISSIONS
         ) + ". Retired historical role values remain audit-readable but cannot be assigned."
 
     if "acuity" in lower and any(term in lower for term in (
@@ -206,7 +210,8 @@ def _system_information_answer(lower: str, config: Dict[str, Any]) -> str | None
         return (
             f"The model uses acuity levels 1–5: {levels}. Lower numbers are more urgent. "
             "The colour/category names are this research project's MTS-style display convention, "
-            "not an official Manchester Triage classification; clinician review is required."
+            "not an official Manchester Triage classification. "
+            "The Triage Nurse records the triage decision."
         )
 
     if "model" in lower and any(term in lower for term in (
@@ -221,15 +226,14 @@ def _system_information_answer(lower: str, config: Dict[str, Any]) -> str | None
 
     if any(term in lower for term in ("notification routing", "who receives", "notifications go")):
         return (
-            "Repeat/overdue observations and requested information go to the ED Nurse; "
-            "triage review and completed reassessments go to the requesting Triage Nurse; "
-            "clinical escalations go to the ED Doctor; system, security and monthly-retraining notices go to ITD."
+            "The Triage Nurse receives repeat-observation alerts and requests for information. "
+            "ED Consultants receive escalations. ITD receives system, security and monthly-retraining notices."
         )
 
     if "workflow" in lower and any(term in lower for term in ("clinical", "triage", "how does", "what is")):
         return (
-            "The clinical workflow is ED Nurse observations → Triage Nurse plus the advisory AI assessment → "
-            "ED Doctor when escalation is required. Requested observations return to the requesting Triage Nurse or ED Doctor on a new exact workflow run."
+            "The Triage Nurse records observations, assigns acuity and escalates when needed. "
+            "The ED Consultant reviews escalated cases. Requested results return to the requesting role on a new recorded assessment."
         )
 
     if "retrain" in lower and any(term in lower for term in ("when", "schedule", "process", "automatic", "monthly")):
@@ -536,7 +540,7 @@ def _compose_itd_answer(
             overdue = int(audit.get("overdue_vitals_alerts_active") or 0)
             answer += (
                 f" {overdue} active overdue-observation alert(s) are recorded; "
-                "these alerts are routed to the ED Nurse role."
+                "these alerts are routed to the Triage Nurse role."
             )
         return answer
 
@@ -580,7 +584,7 @@ def _compose_itd_answer(
     if audit and any(word in lower for word in ("overdue", "vital", "observation", "recheck")):
         return (
             f"{int(audit.get('overdue_vitals_alerts_active') or 0)} active overdue-observation "
-            f"alert(s) are recorded. They are routed to the ED Nurse role."
+            f"alert(s) are recorded. They are routed to the Triage Nurse role."
         )
 
     if audit and any(word in lower for word in ("latest", "most recent", "recent entry")):

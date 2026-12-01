@@ -141,7 +141,7 @@ export default function Analytics() {
                 {[["Improving", trendSummary.improving, "#2E7D32"], ["Deteriorating", trendSummary.deteriorating, T.red], ["Unchanged", trendSummary.unchanged, T.blue], ["Insufficient data", trendSummary.insufficient_data, T.grey500]].map(([label, value, colour]) => <span key={label} style={{ fontSize: 11.5, fontWeight: 700, color: colour, background: "#F5F7F7", border: `1px solid ${T.borderSoft}`, borderRadius: 999, padding: "4px 8px" }}>{label}: {value || 0}</span>)}
               </div>
             </div>
-            {!selectedTrend ? <EmptyState>No reassessment history exists in this time window yet. Trends appear after an ED Nurse records repeat observations.</EmptyState> : <>
+            {!selectedTrend ? <EmptyState>No reassessment history exists in this time window yet. Trends appear after a Triage Nurse records repeat observations.</EmptyState> : <>
               <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
                 <select aria-label="Patient trend" value={selectedTrend.case_uid} onChange={(e) => setTrendCaseUid(e.target.value)} style={{ minWidth: 260, flex: 1, fontFamily: T.font, fontSize: 13, padding: "8px 10px", borderRadius: 8, border: `1px solid ${T.border}`, background: T.surface }}>
                   {patientTrends.map((row) => <option key={row.case_uid} value={row.case_uid}>{patientWithEncounter(row)} · {row.reassessment_count} reassessment{row.reassessment_count === 1 ? "" : "s"}</option>)}

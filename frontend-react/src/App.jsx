@@ -138,7 +138,13 @@ export default function App() {
   };
 
   const navItems = useMemo(() => navForSession(session), [session]);
-  useEffect(() => { if (entered && (!tab || !navItems.includes(tab))) setTab(navItems[0] || null); }, [entered, navItems, tab]);
+  useEffect(() => {
+    if (entered && (!tab || !navItems.includes(tab))) {
+      const roles = session?.roles || [];
+      const consultant = roles.includes("ed_doctor") && !roles.includes("triage_nurse") && !roles.includes("security_admin");
+      setTab(consultant && navItems.includes("escalations") ? "escalations" : navItems[0] || null);
+    }
+  }, [entered, navItems, session, tab]);
   useEffect(() => { if (entered) refreshCases(); }, [entered, refreshCases]);
 
   /* The durable API is authoritative when complete. During a reported
@@ -243,6 +249,20 @@ export default function App() {
     if (triageNavigation.current) triageNavigation.current(action, undefined, sameViewCaseUid);
     else action();
   };
+  const pinCase = (current) => {
+    setQuery("");
+    setCases((prev) => {
+      const rows = prev || [];
+      const index = rows.findIndex((row) => row.case_uid === current.case_uid);
+      if (index < 0) return [current, ...rows];
+      return rows.map((row, i) => i === index ? current : row);
+    });
+  };
+  const openTriageObservations = current => {
+    pinCase(current);
+    selectTriageCase(current.case_uid);
+    setTab("triage");
+  };
   const onOpenCase = async (n) => {
     setNotifOpen(false);
     const request = ++notificationNavigation.current;
@@ -263,15 +283,7 @@ export default function App() {
     if (request !== notificationNavigation.current) return;
     navigate(async () => {
       if (request !== notificationNavigation.current) return;
-      if (current) {
-        setQuery("");
-        setCases((prev) => {
-          const rows = prev || [];
-          const index = rows.findIndex((row) => row.case_uid === n.caseUid);
-          if (index < 0) return [current, ...rows];
-          const next = rows.slice(); next[index] = current; return next;
-        });
-      }
+      if (current) pinCase(current);
       setTab(destination.tab);
       if (destination.selection === "selected") {
         setSelectedUid(n.caseUid);
@@ -331,8 +343,8 @@ export default function App() {
   const view = (() => {
     switch (tab) {
       case "triage": return <Triage cases={searchActive ? (searchResults || []) : (cases || [])} casesError={searchActive ? (searchError || casesError) : casesError} casesLoading={!searchActive && cases === null} refresh={refreshCases} selectedUid={selectedUid} setSelectedUid={selectTriageCase} query={query} searchActive={searchActive} searchBusy={searchBusy} toast={toast} onDecision={recordDecision} permissions={session.permissions || []} canExplainAcuity={canExplainAcuity} presentation={presentation} serverTotal={casesMeta?.total ?? (cases || []).length} hasMore={Boolean(casesMeta?.has_more)} onLoadMore={loadMoreCases} loadingMore={loadingMore} navigationGuard={triageNavigation} />;
-      case "review": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} />;
-      case "escalations": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} escalationsOnly focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} />;
+      case "review": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
+      case "escalations": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} escalationsOnly focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
       case "analytics": return <Analytics toast={toast} />;
       case "audit": return <AuditLog />;
       case "model": return <ModelPerformance />;

@@ -12,7 +12,13 @@ ALLOWED_NOTIFICATION_KINDS = {
     "overdue_vitals", "escalation", "clinical_alert", "information_request",
     "triage_review", "monthly_retraining",
 }
-ALLOWED_TARGET_ROLES = {"ed_nurse", "triage_nurse", "ed_doctor", "security_admin"}
+OBSERVATION_TARGET_ROLE = "triage_nurse"
+LEGACY_OBSERVATION_TARGET_ROLE = "ed_nurse"
+ALLOWED_TARGET_ROLES = {LEGACY_OBSERVATION_TARGET_ROLE, OBSERVATION_TARGET_ROLE, "ed_doctor", "security_admin"}
+
+
+def current_notification_target(role: str | None) -> str | None:
+    return OBSERVATION_TARGET_ROLE if role == LEGACY_OBSERVATION_TARGET_ROLE else role
 TERMINAL_SMS_STATES = {
     "submitted", "delivered", "failed_permanent", "ambiguous",
     "cap_blocked", "disabled", "cancelled",

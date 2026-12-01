@@ -286,7 +286,10 @@ def safe_assessment_response(case_uid: str, source_dataset: str,
                              workflow_result: Dict[str, Any]) -> Dict[str, Any]:
     """Assessment result DTO: prediction + safety, never raw case/identifiers/
     outcomes. Pulls acuity from the nested final_acuity_assessment."""
+    from app.rules.mts_presentation import describe_mts_checklist
+
     faa = workflow_result.get("final_acuity_assessment") or {}
+    mts = workflow_result.get("mts_assessment") or {}
     decision = workflow_result.get("decision") or {}
     data_validation = workflow_result.get("data_validation") or {}
     safety_review = workflow_result.get("safety_review") or {}
@@ -315,7 +318,8 @@ def safe_assessment_response(case_uid: str, source_dataset: str,
             ml_prediction.get("prediction_available") and ml_acuity is not None and not ml_error
         ),
         "ml_predicted_acuity": ml_acuity,
-        "mts_assessment": workflow_result.get("mts_assessment") or {},
+        "mts_assessment": mts,
+        "mts_checklist_summary": describe_mts_checklist(mts),
         "ml_prediction_error": ml_error,
         "model_note": ml_prediction.get("model_note"),
         "rules_category": decision.get("category"),
@@ -724,13 +728,13 @@ def safe_recorded_explanation_response(case_uid: str, source_dataset: str,
         "generation_status": status,
         "generation_reason": reason,
         "explanation_source": "autogen_verified_evidence" if used_autogen else "recorded_evidence",
-        "explanation_policy": "recorded_decision_v3",
+        "explanation_policy": "recorded_decision_v4",
         "final_explanation": explanation,
         "evidence_links": links,
+        "mts_checklist_summary": facts["checklist"].checklist_summary if "checklist" in facts else None,
         "safety_failures": [],
         "explanation_agent_only": used_autogen,
         "explanation_only": True,
-        "clinician_review_required": True,
         "research_only": True,
         "not_for_clinical_use": True,
     }

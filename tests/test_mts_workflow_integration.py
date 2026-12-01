@@ -43,7 +43,7 @@ def test_nursing_checklist_is_in_exact_run_and_audit_then_can_only_raise_recomme
     case = uid()
     first = client.post(f"/cases/{case}/assessments", headers=headers()).json()
     body = checklist(client, case)
-    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers("ed_nurse"), json=body)
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
     assert saved.status_code == 200, saved.text
     stale = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
     assert stale.status_code == 409
@@ -80,7 +80,7 @@ def test_opening_a_case_saves_one_automatic_run_per_observation_version(client):
     assert first["workflow_run_id"] == reopened["workflow_run_id"]
     assert reopened["saved_assessment"] is True
     assert reopened["workflow_state"]["assessment_run_by_role"] == "system"
-    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers("ed_nurse"), json=checklist(client, case))
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=checklist(client, case))
     assert saved.status_code == 200
     after_edit = client.post(automatic, headers=headers()).json()
     assert after_edit["workflow_run_id"] != first["workflow_run_id"]
@@ -92,6 +92,116 @@ def test_opening_a_case_saves_one_automatic_run_per_observation_version(client):
         assert run.performed_by_actor_type == "system"
         assert run.assessment_triggered_by_role == "triage_nurse"
         assert run.assessment_triggered_by_user_id
+
+
+def test_explanation_lists_only_pending_discriminators_and_updates_on_repeat(client, monkeypatch):
+    monkeypatch.setenv("ALTER_DISABLE_MULTIAGENT_EXPLANATION", "true")
+    case = uid()
+    automatic = f"/cases/{case}/assessments?prefer_saved=true"
+    initial = client.post(automatic, headers=headers()).json()
+    proposal = initial["mts_checklist_summary"]
+    assert proposal["confirm_flowchart"] is True
+    assert proposal["flowchart_label"] == "Chest pain"
+    assert any(item["label"] == "Airway compromise" for item in proposal["pending_discriminators"])
+    body = checklist(client, case)
+    body["observations"].update(
+        airway_compromise={"state": "repeat_pending"},
+        inadequate_breathing={"state": "assessed", "value": False},
+    )
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
+    assert saved.status_code == 200
+    pending = client.post(automatic, headers=headers()).json()
+    endpoint = f"/cases/{case}/multiagent-explanations"
+    explanation = client.post(endpoint, headers=headers(), json={"workflow_run_id": pending["workflow_run_id"]}).json()
+    assert explanation["mts_checklist_summary"] == pending["mts_checklist_summary"]
+    assert explanation["mts_checklist_summary"]["pending_discriminators"] == [
+        {"id": "airway_compromise", "label": "Airway compromise", "state": "repeat_pending"}
+    ]
+    assert "MTS checklist pending input for 1 discriminator." in explanation["final_explanation"]
+    assert "clinician review is required" not in explanation["final_explanation"].lower()
+    assert "incomplete" not in explanation["final_explanation"].lower()
+    body = saved.json()["checklist"]
+    body["observations"]["airway_compromise"] = {"state": "assessed", "value": False}
+    assert client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body).status_code == 200
+    completed = client.post(automatic, headers=headers()).json()
+    explanation = client.post(endpoint, headers=headers(), json={"workflow_run_id": completed["workflow_run_id"]}).json()
+    assert explanation["mts_checklist_summary"]["state"] == "complete"
+    assert explanation["mts_checklist_summary"]["pending_discriminators"] == []
+    assert "MTS checklist complete." in explanation["final_explanation"]
+
+
+def test_repeat_pending_does_not_satisfy_requested_information_and_results_preserve_saved_checklist(client):
+    from app.api.case_routes import _append_workflow_state
+    case = uid()
+    _append_workflow_state({"case_uid": case, "case_status": "request_more_info", "requesting_role": "ed_doctor",
+        "request_timestamp": "2026-10-01T10:00:00+00:00", "requested_fields": ["Blood test results"],
+        "last_vitals_updated_at": "2026-10-01T09:00:00+00:00"})
+    body = checklist(client, case)
+    body["observations"] = {"airway_compromise": {"state": "repeat_pending"}}
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
+    assert saved.status_code == 200
+    state = client.get(f"/cases/{case}", headers=headers()).json()["workflow_state"]
+    assert state["case_status"] == "request_more_info"
+    assert not state.get("information_response_received_at")
+    assert state["last_vitals_updated_at"] == "2026-10-01T09:00:00+00:00"
+    request = client.post(f"/cases/{case}/followups", headers=headers(), json={
+        "updated_context": "Blood test result recorded at 10:15.",
+    })
+    assert request.status_code == 200, request.text
+    state = request.json()["workflow_state"]
+    assert state["information_response_by_role"] == "triage_nurse"
+    assert state["reassessment_target_role"] == "ed_doctor"
+    assert state["supporting_information"]["note"] == "Blood test result recorded at 10:15."
+    assert request.json()["additional_information"]["acuity_recomputed_from_structured_inputs"] is False
+    current = client.get(f"/cases/{case}/mts-checklist", headers=headers()).json()
+    assert current["checklist"]["observations"]["airway_compromise"]["state"] == "repeat_pending"
+    assert current["revision"] == saved.json()["revision"]
+    assert current["observations_at"] == saved.json()["checklist"]["expected_observations_at"]
+    run = client.get(f"/cases/{case}/mts-assessment", headers=headers("ed_doctor"),
+                     params={"workflow_run_id": state["latest_workflow_run_id"]}).json()
+    assert run["mts_assessment"]["observations"]["airway_compromise"]["state"] == "repeat_pending"
+
+
+def test_consultant_observation_handoff_waits_for_exact_assessment(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("NOTIFICATION_BACKEND", "sqlite")
+    monkeypatch.setenv("NOTIFICATION_SQLITE_PATH", str(tmp_path / "handoff.sqlite3"))
+    monkeypatch.setenv("SMS_ENABLED", "false")
+    monkeypatch.setenv("SMS_PUBLISH_ENABLED", "false")
+    case = uid()
+    automatic = f"/cases/{case}/assessments?prefer_saved=true"
+    initial = client.post(automatic, headers=headers()).json()
+    review_url = f"/cases/{case}/reviews"
+    escalation = client.post(review_url, headers=headers(), json={
+        "review_status": "ESCALATION_REQUIRED", "workflow_run_id": initial["workflow_run_id"],
+        "review_comment": "Senior assessment requested.",
+    })
+    assert escalation.status_code == 200, escalation.text
+    requested = client.post(review_url, headers=headers("ed_doctor"), json={
+        "review_status": "REQUEST_MORE_INFORMATION", "workflow_run_id": initial["workflow_run_id"],
+        "requested_fields": ["Repeat vital signs"], "review_comment": "Repeat the respiratory rate.",
+    })
+    assert requested.status_code == 200, requested.text
+    state = client.get(f"/cases/{case}", headers=headers()).json()["workflow_state"]
+    assert state["information_request_note"] == "Repeat the respiratory rate."
+    nurse_notices = client.get("/notifications", headers=headers()).json()["notifications"]
+    assert any(n["case_uid"] == case and n["kind"] == "information_request" for n in nurse_notices)
+    body = checklist(client, case)
+    body["observations"] = {"resprate": {"state": "assessed", "value": 21}}
+    update = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
+    assert update.status_code == 200, update.text
+
+    def consultant_receipts():
+        return [n for n in client.get("/notifications", headers=headers("ed_doctor")).json()["notifications"]
+                if n["case_uid"] == case and n["kind"] == "triage_review"]
+
+    assert consultant_receipts() == []
+    after = client.post(automatic, headers=headers()).json()
+    assert after["workflow_run_id"] != initial["workflow_run_id"]
+    assert after["workflow_state"]["reassessment_target_role"] == "ed_doctor"
+    assert after["workflow_state"]["escalation_status"] == "requested"
+    assert len(consultant_receipts()) == 1
+    client.post(automatic, headers=headers()).raise_for_status()
+    assert len(consultant_receipts()) == 1
 
 
 def test_saved_explanation_records_verified_drivers_from_the_actual_model(client, monkeypatch):
@@ -128,7 +238,7 @@ def test_saved_explanation_records_verified_drivers_from_the_actual_model(client
     assert saved_model_drivers(saved) is None
 
 
-@pytest.mark.parametrize("role", ["researcher", "governance_auditor", "ed_doctor"])
+@pytest.mark.parametrize("role", ["researcher", "ed_nurse", "governance_auditor", "ed_doctor"])
 def test_roles_without_nursing_observation_permission_cannot_change_checklists(client, role):
     case = uid()
     response = client.post(f"/cases/{case}/mts-checklist", json=checklist(client, case), headers=headers(role))
@@ -155,12 +265,12 @@ def test_reference_is_frozen_separate_from_predictions_and_unblinded_labels_are_
         "reference_method": "unblinded_clinician_review", "reference_provenance": "Explicit test annotation; not real clinical evidence"}
     response = client.post("/research/mts/references", json=body, headers=headers("ed_doctor"))
     assert response.status_code == 200, response.text
-    report = client.get("/research/mts/evaluation", headers=headers("researcher")).json()
+    report = client.get("/research/mts/evaluation", headers=headers("governance_auditor")).json()
     assert report["reference_cases"] == 0
     assert report["flowchart_selection"]["accuracy"] is None
     body["reference_method"] = "independent_clinician_review"
     assert client.post("/research/mts/references", json=body, headers=headers("ed_doctor")).status_code == 200
-    report = client.get("/research/mts/evaluation", headers=headers("researcher")).json()
+    report = client.get("/research/mts/evaluation", headers=headers("governance_auditor")).json()
     assert report["reference_cases"] == 1
     assert report["flowchart_selection"]["accuracy"] == 1
     assert report["unsupported_clinical_claims"]["explanations_with_unsupported_claims"] is None
@@ -243,7 +353,7 @@ def test_explanation_review_binds_exact_saved_text_and_counts_each_explanation(c
     for explanation_id, claims in ((first, ["Unsupported test symptom"]), (second, [])):
         body.update(explanation_id=explanation_id, unsupported_claims=claims)
         assert client.post("/research/mts/references", headers=headers(), json=body).status_code == 200
-    report = client.get("/research/mts/evaluation", headers=headers("researcher")).json()
+    report = client.get("/research/mts/evaluation", headers=headers("governance_auditor")).json()
     assert report["reference_cases"] == 1
     assert report["unsupported_clinical_claims"]["reviewed_explanations"] == 2
     assert report["unsupported_clinical_claims"]["explanations_with_unsupported_claims"] == 1
@@ -286,7 +396,7 @@ def test_missing_ml_preserves_red_finding_and_mts_evaluation(client):
         'reference_method': 'independent_clinician_review', 'reference_provenance': 'Unit test reference only'}
     saved = client.post('/research/mts/references', headers=headers('ed_doctor'), json=reference)
     assert saved.status_code == 200, saved.text
-    metrics = client.get('/research/mts/evaluation', headers=headers('researcher')).json()['by_presenting_complaint']['all']
+    metrics = client.get('/research/mts/evaluation', headers=headers('governance_auditor')).json()['by_presenting_complaint']['all']
     assert metrics['mts_category']['evaluated_cases'] == metrics['final_category']['evaluated_cases'] == 1
     assert metrics['ml_category']['evaluated_cases'] == 0
 
@@ -407,7 +517,7 @@ def test_checklist_measurements_share_clock_provenance_and_requested_information
         'overdue_vitals_alert_active': True})
     body = checklist(client, case)
     body['observations']['heartrate'] = {'state': 'assessed', 'value': 90}
-    response = client.post(f'/cases/{case}/mts-checklist', headers=headers('ed_nurse'), json=body)
+    response = client.post(f'/cases/{case}/mts-checklist', headers=headers(), json=body)
     assert response.status_code == 200, response.text
     state = _latest_workflow_state(case)
     measured_at = state['last_vitals_updated_at']
@@ -417,7 +527,7 @@ def test_checklist_measurements_share_clock_provenance_and_requested_information
     assert state['reassessment_target_role'] == 'ed_doctor'
     assert state['information_response_to_request_at'] == '2026-10-01T10:00:00+00:00'
     assert state['case_status'] == 'request_more_info'
-    assert state['observation_provenance']['heartrate']['recorded_by_role'] == 'ed_nurse'
+    assert state['observation_provenance']['heartrate']['recorded_by_role'] == 'triage_nurse'
     body = response.json()['checklist']; body['notes'] = 'Notes-only save does not repeat vitals'
     assert client.post(f'/cases/{case}/mts-checklist', headers=headers(), json=body).status_code == 200
     assert _latest_workflow_state(case)['last_vitals_updated_at'] == measured_at
@@ -447,7 +557,7 @@ def test_separate_explanation_reviews_do_not_displace_reference_and_corrections_
     assert client.post('/research/mts/references', headers=headers(), json=body).status_code == 200
     body['reference_category'] = 4
     assert client.post('/research/mts/references', headers=headers(), json=body).status_code == 409
-    report = client.get('/research/mts/evaluation', headers=headers('researcher')).json()
+    report = client.get('/research/mts/evaluation', headers=headers('governance_auditor')).json()
     assert report['reference_cases'] == 1 and report['unsupported_clinical_claims']['reviewed_explanations'] == 1
 
 
@@ -475,7 +585,7 @@ def test_evaluation_rejects_explanation_reviews_without_exact_saved_evidence(cli
     elif damage == "missing_digest":
         review.pop("explanation_sha256")
     append_record("mts_explanation_review", review)
-    response = client.get("/research/mts/evaluation", headers=headers("researcher"))
+    response = client.get("/research/mts/evaluation", headers=headers("governance_auditor"))
     assert response.status_code == 503
     assert response.json()["code"] == "research_evidence_integrity_error"
 
@@ -485,7 +595,7 @@ def test_evaluation_rejects_orphaned_guideline_reference(client):
 
     append_record("mts_guideline_review", {"case_uid": "test-case", "workflow_run_id": "test-run",
                   "reference_id": "missing-reference", "target": "final_category", "guideline_consistent": True})
-    response = client.get("/research/mts/evaluation", headers=headers("researcher"))
+    response = client.get("/research/mts/evaluation", headers=headers("governance_auditor"))
     assert response.status_code == 503
     assert response.json()["code"] == "research_evidence_integrity_error"
 
@@ -504,7 +614,7 @@ def test_legacy_combined_review_requires_a_saved_exact_link_to_count(client):
                  "unsupported_claims": ["Test claim"]}
     append_record("mts_reference", {**reference, "explanation_id": explanation["record_id"]})
     append_record("mts_reference", {**reference, "case_uid": "other-case"})
-    response = client.get("/research/mts/evaluation", headers=headers("researcher"))
+    response = client.get("/research/mts/evaluation", headers=headers("governance_auditor"))
     assert response.status_code == 200, response.text
     result = response.json()["unsupported_clinical_claims"]
     assert result["generated_explanations"] == result["reviewed_explanations"] == 1
@@ -520,7 +630,7 @@ def test_doctor_reads_frozen_trace_and_researcher_cannot_read_clinical_evidence(
     doctor = client.get(url, headers=headers('ed_doctor'))
     assert doctor.status_code == 200, doctor.text
     assert doctor.json()['mts_assessment'] == run['mts_assessment']
-    assert client.get(url, headers=headers('researcher')).status_code == 403
+    assert client.get(url, headers=headers('governance_auditor')).status_code == 403
     assert client.get(f'/cases/{case}/mts-assessment?workflow_run_id=wrong', headers=headers()).status_code == 409
 
 

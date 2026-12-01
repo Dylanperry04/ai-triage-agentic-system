@@ -79,18 +79,13 @@ def test_role_matrix_enforces_ed_workflow_and_removed_role():
     triage = authz.permissions_for(_ctx("triage_nurse"))
     doctor = authz.permissions_for(_ctx("ed_doctor"))
 
+    assert not ed_nurse
+    assert not authz.permissions_for(_ctx("researcher"))
     assert {
         authz.PERM_RECORD_VITALS,
         authz.PERM_UPDATE_VITALS,
         authz.PERM_PROVIDE_REQUESTED_INFORMATION,
-    } <= ed_nurse
-    assert not ed_nurse & {
-        authz.PERM_RUN_TRIAGE_ASSESSMENT,
-        authz.PERM_ACCEPT_ACUITY,
-        authz.PERM_OVERRIDE_ACUITY,
-        authz.PERM_RESOLVE_ESCALATION,
-    }
-    assert {
+        authz.PERM_ACKNOWLEDGE_OVERDUE_VITALS,
         authz.PERM_RUN_TRIAGE_ASSESSMENT,
         authz.PERM_REVIEW_AI_PREDICTION,
         authz.PERM_ACCEPT_ACUITY,
@@ -98,7 +93,7 @@ def test_role_matrix_enforces_ed_workflow_and_removed_role():
         authz.PERM_REQUEST_INFORMATION,
         authz.PERM_ESCALATE_CASE,
     } <= triage
-    assert authz.PERM_UPDATE_VITALS not in triage
+    assert authz.PERM_RESOLVE_ESCALATION not in triage
     assert {
         authz.PERM_REVIEW_ESCALATION,
         authz.PERM_REQUEST_INFORMATION,
@@ -107,7 +102,8 @@ def test_role_matrix_enforces_ed_workflow_and_removed_role():
     } <= doctor
     assert authz.PERM_UPDATE_VITALS not in doctor
     assert authz.PERM_ACCEPT_ACUITY not in doctor
-    assert map_groups_to_roles(["ed-nurses"]) == ["ed_nurse"]
+    assert map_groups_to_roles(["ed-nurses", "researchers"]) == []
+    assert map_groups_to_roles(["ed-consultants", "ed-doctors"]) == ["ed_doctor"]
     assert map_groups_to_roles(["clinical-supervisors", "clinical_supervisor"]) == []
 
 

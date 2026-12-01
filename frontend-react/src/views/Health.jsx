@@ -74,7 +74,7 @@ export default function Health({ session }) {
       </div>
       <Eyebrow style={{ marginTop: 20, marginBottom: 9 }}>Governance gates</Eyebrow>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: 11 }}>
-        <Light ok label="Human review required" detail="Every model output requires a clinician decision; nothing auto-actions." />
+        <Light ok label="Nurse-led triage" detail="The Triage Nurse records decisions. Escalations go to an ED Consultant." />
         <Light ok label="Leakage guard" detail="Triage-time fields only — recorded acuity and retrospective outcomes are never shown to the model or this UI." />
         <Light ok label="Patient/stay display labels" detail="Clinical screens show patient names when present, otherwise patient or stay numbers." />
         {Array.isArray(govChecks) && govChecks.slice(0, 4).map((c, i) => (

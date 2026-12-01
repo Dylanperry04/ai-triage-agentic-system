@@ -28,7 +28,7 @@ const reviewTimeMs = (c) => {
   return Number.isNaN(n) ? 0 : n;
 };
 
-export default function ReviewQueue({ cases, casesError, refresh, decisionMap, toast, session, escalationsOnly = false, focusUid = null, onFocusHandled }) {
+export default function ReviewQueue({ cases, casesError, refresh, decisionMap, toast, session, escalationsOnly = false, focusUid = null, onFocusHandled, onRecordObservations }) {
   const [filter, setFilter] = useState(0);
   const [open, setOpen] = useState(null);
   const [note, setNote] = useState("");
@@ -41,6 +41,7 @@ export default function ReviewQueue({ cases, casesError, refresh, decisionMap, t
   const senior = roles.has("ed_doctor") || roles.has("security_admin");
   const permissions = new Set(session?.permissions || []);
   const canRequestInfo = permissions.has("can_request_information");
+  const canRecordObservations = permissions.has("can_record_mts_checklist") && permissions.has("can_update_vitals");
   const canReviewEscalation = permissions.has("can_review_escalation");
   const canResolveEscalation = permissions.has("can_resolve_escalation");
   const canClose = permissions.has("can_close_case") && senior;
@@ -237,13 +238,18 @@ export default function ReviewQueue({ cases, casesError, refresh, decisionMap, t
           </div>
           <div style={{ fontSize: 12.5, color: T.slate, marginTop: 10, fontFamily: T.mono }}>Review state: {String(open.workflow_state?.review_status || open.workflow_state?.case_status || "recorded").replace(/_/g, " ")}</div>
           {open.workflow_state?.escalation_reason && <div style={{ fontSize: 12.5, color: T.ink, background: T.yellow50, border: "1px solid #EEDD9A", borderRadius: 8, padding: "9px 11px", marginTop: 10, lineHeight: 1.5 }}><b>Triage Nurse escalation reason:</b> {open.workflow_state.escalation_reason}</div>}
+          {open.workflow_state?.supporting_information?.note && <details style={{ marginTop: 10, fontSize: 13 }}>
+            <summary>Latest test results or supporting information</summary>
+            <p style={{ whiteSpace: "pre-wrap" }}>{open.workflow_state.supporting_information.note}</p>
+          </details>}
+          {canRecordObservations && onRecordObservations && !isClosed(open) && <Btn kind="quiet" style={{ marginTop: 10 }} onClick={() => onRecordObservations(open)}>Record observations or test results</Btn>}
           {open.workflow_state?.latest_system_acuity != null && <div style={{ fontSize: 12.5, color: T.slate, marginTop: 10 }}>Linked AI recommendation: <b>{acuityLabel(open.workflow_state.latest_system_acuity)} · {catOf(open.workflow_state.latest_system_acuity).name}</b></div>}
           {!open.workflow_state?.latest_workflow_run_id && canAct && <ErrorNote>This historical case has no exact workflow-run link. Record a new assessment before taking a new clinical action.</ErrorNote>}
           {canAct && open.workflow_state?.latest_workflow_run_id && (
             <div style={{ borderTop: `1px solid ${T.borderSoft}`, marginTop: 16, paddingTop: 16 }}>
-              <Eyebrow style={{ marginBottom: 10 }}>{activeEscalation(open) ? "ED Doctor final review" : "Clinical disposition"}</Eyebrow>
+              <Eyebrow style={{ marginBottom: 10 }}>{activeEscalation(open) ? "ED Consultant final review" : "Clinical disposition"}</Eyebrow>
               {activeEscalation(open) && canResolveEscalation && <>
-                <div style={{ fontSize: 12.5, color: T.slate, marginBottom: 8 }}>Select the final acuity. Keeping the linked AI acuity confirms it; selecting another acuity records the doctor's change.</div>
+                <div style={{ fontSize: 12.5, color: T.slate, marginBottom: 8 }}>Select the final acuity. The decision will be recorded under the ED Consultant's account.</div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 6, marginBottom: 12 }}>
                   {[1, 2, 3, 4, 5].map((n) => <button key={n} onClick={() => setFinalAcuity(n)} style={{ fontFamily: T.mono, fontWeight: 800, padding: "8px 0", cursor: "pointer", borderRadius: 8, border: `2px solid ${finalAcuity === n ? MTS[n].colour : T.border}`, color: finalAcuity === n ? MTS[n].text : T.ink, background: finalAcuity === n ? MTS[n].colour : T.surface }}>{n}</button>)}
                 </div>
@@ -252,7 +258,7 @@ export default function ReviewQueue({ cases, casesError, refresh, decisionMap, t
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 {canReviewEscalation && ["requested", "pending"].includes(escState(open)) && <Btn kind="quiet" disabled={!note.trim()} onClick={() => act(() => decisions.confirmEscalation(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, note: note.trim() }), "Escalation accepted", `You have taken ownership of ${patientWithEncounter(open)}.`)}>Take ownership</Btn>}
                 {canResolveEscalation && activeEscalation(open) && <Btn disabled={!note.trim()} onClick={() => act(() => decisions.resolveEscalation(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, note: note.trim(), decision: `Acuity ${finalAcuity}`, finalAcuity }), "Final acuity recorded", `${patientWithEncounter(open)} escalation resolved at Acuity ${finalAcuity}.`)}>{finalAcuity === priorityFromCategory(open.workflow_state.latest_system_acuity, null) ? "Confirm acuity & resolve" : "Change acuity & resolve"}</Btn>}
-                {canRequestInfo && <Btn kind="danger" onClick={() => act(() => decisions.requestInfo(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, fields: [], comment: note.trim() || "Further information required before the final decision." }), "Information requested", `The ED Nurse has been notified to update ${patientWithEncounter(open)}.`)}><Undo2 size={14} style={{ verticalAlign: -2, marginRight: 6 }} />Request more info</Btn>}
+                {canRequestInfo && <Btn kind="danger" onClick={() => act(() => decisions.requestInfo(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, fields: [], comment: note.trim() || "Further information required before the final decision." }), "Information requested", `${patientWithEncounter(open)} is pending information from the Triage Nurse.`)}><Undo2 size={14} style={{ verticalAlign: -2, marginRight: 6 }} />Request more info</Btn>}
                 {canClose && !activeEscalation(open) && <Btn onClick={() => act(() => decisions.discharge(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, comment: note.trim() || undefined }), "Patient discharged", `${patientWithEncounter(open)} removed from live queues; the full record stays in the audit trail.`)}><BadgeCheck size={15} style={{ verticalAlign: -3, marginRight: 6 }} />Discharge patient</Btn>}
                 {canClose && !activeEscalation(open) && <Btn kind="quiet" onClick={() => act(() => decisions.closeAdmitted(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, comment: note.trim() || "Case closed — admitted to ward." }), "Case closed — admitted", `${patientWithEncounter(open)} removed from live queues; recorded as admitted, not discharged.`)}>Close case (admitted)</Btn>}
               </div>

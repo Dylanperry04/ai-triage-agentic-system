@@ -12,6 +12,7 @@ from app.security import authz
 from app.schemas.mts import MTSChecklist, current_checklist
 from app.rules.mts_catalog import CHARTS, SOURCE, VERSION, catalog_payload, catalog_hash, propose_flowchart
 from app.rules.mts_assessment import evaluate_mts_checklist
+from app.rules.mts_presentation import describe_mts_checklist
 from app.storage.mts_repository import read_records, append_record, require_demo_research
 
 router = APIRouter()
@@ -128,12 +129,15 @@ def save_checklist(case_uid: str, body: MTSChecklist,
         and (field in body.reassessed_measurements or old_observations.get(field, {}).get("state") != "assessed"
              or old_observations.get(field, {}).get("value") != observation.value)]
     values["reassessed_measurements"] = []
-    changed_findings = any(o.model_dump() != old_observations.get(field)
+    supplied_finding = any(o.state in ("assessed", "not_applicable") and o.model_dump() != old_observations.get(field)
                            for field, o in body.observations.items())
     changed_notes = body.notes.strip() != str((previous_checklist or {}).get("notes") or "").strip()
+    request_pending = bool(state.get("request_timestamp")) and not state.get("information_response_received_at")
     from app.services.observation_update import observation_transition
     transition = observation_transition(state, ctx=ctx, now=now, assessed_measurements=assessed_fields,
-        answered=bool(assessed_fields or changed_findings or changed_notes))
+        answered=request_pending and bool(assessed_fields or supplied_finding or changed_notes))
+    active_escalation = _active_escalation_exists(state)
+    case_status = state.get("case_status") if active_escalation or state.get("case_status") == "request_more_info" else "new_unreviewed"
     record = _merge_workflow_state(state, {"case_uid": case_uid, "source_dataset": rc.source_dataset,
         "updated_at_utc": now, "latest_triage_updates_at": now,
         "latest_triage_updates": updates, "mts_checklist": values,
@@ -141,9 +145,9 @@ def save_checklist(case_uid: str, body: MTSChecklist,
         "last_action": "MTS_CHECKLIST_RECORDED", "mts_checklist_recorded_by": ctx.user_id,
         "latest_workflow_run_id": None,
         "mts_checklist_requires_assessment": True,
-        "case_status": state.get("case_status", "new_unreviewed") if _active_escalation_exists(state) else "new_unreviewed",
+        "case_status": case_status or "new_unreviewed",
         "review_status": "observations_updated_pending_assessment",
-        "_reopen_for_reassessment": not _active_escalation_exists(state),
+        "_reopen_for_reassessment": not active_escalation,
         "mts_checklist_recorded_roles": list(ctx.roles),
         "mts_selection_proposal": proposal, **transition})
     _append_workflow_state(record)
@@ -205,8 +209,10 @@ def explanations(case_uid: str, workflow_run_id: str,
 def recorded_assessment(case_uid: str, workflow_run_id: str,
         ctx=Depends(requires(authz.PERM_VIEW_CLINICAL_CONTENT, "view_recorded_mts_assessment"))):
     run = _run_for_review(case_uid, workflow_run_id)
+    mts = run.get("mts_assessment") or {}
     return {"case_uid": case_uid, "workflow_run_id": workflow_run_id,
-            "timestamp_utc": run.get("timestamp_utc"), "mts_assessment": run.get("mts_assessment") or {},
+            "timestamp_utc": run.get("timestamp_utc"), "mts_assessment": mts,
+            "mts_checklist_summary": describe_mts_checklist(mts),
             "ml_acuity": run.get("predicted_mimic_acuity"), "final_acuity": run.get("final_acuity"),
             "system_identity": run.get("system_identity") or {}}
 

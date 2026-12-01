@@ -162,7 +162,7 @@ export const api = {
      scrolling a queue never creates review evidence or clinician attribution. */
   previewAssessment: (uid) => post(`/cases/${encodeURIComponent(uid)}/assessments?preview=true&prefer_saved=true`),
   uploadSupportingScan: (uid, file) => uploadFile(`/cases/${encodeURIComponent(uid)}/supporting-uploads`, file),
-  /* ED Nurse reassessment / requested-information response.
+  /* Triage Nurse reassessment / requested-information response.
      body: { updated_vitals?, updated_complaint?, updated_context?, scan_uploads? }
      UHL model inputs use temperature in °F (convert from °C before calling).
      Note: patient-specific LLM explanation routes are disabled server-side by

@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import SignIn from "../views/SignIn.jsx";
 
@@ -20,5 +20,26 @@ describe("SignIn", () => {
     expect(screen.queryByText(/demo role selector/i)).toBeNull();
     expect(document.querySelector("input[type=password]")).toBeNull();
     expect(document.querySelector("input[type=email]")).toBeNull();
+  });
+
+  it("offers the named nursing and consultant staff and omits the retired workspace roles", () => {
+    const onSignIn = vi.fn();
+    render(<SignIn session={{
+      demo_role_switcher_available: true,
+      all_role_options: [
+        { role: "triage_nurse", label: "Triage Nurse" },
+        { role: "ed_doctor", label: "ED Consultants" },
+        { role: "ed_nurse", label: "ED Nurse" },
+        { role: "researcher", label: "Researcher" },
+      ],
+    }} onSignIn={onSignIn} />);
+    expect(screen.getByRole("option", { name: "Jennifer Khan" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "ED Nurse" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Researcher" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ED Consultants" }));
+    expect(screen.getByRole("option", { name: "Fergal Cummins" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "Staff member" }), { target: { value: "Damien Ryan" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open workspace" }));
+    expect(onSignIn).toHaveBeenCalledWith("ed_doctor", "Damien Ryan");
   });
 });

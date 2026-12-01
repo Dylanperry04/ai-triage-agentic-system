@@ -119,7 +119,7 @@ class TestRbacAcrossRoutes:
     def test_researcher_cannot_submit_review(self, monkeypatch):
         monkeypatch.setenv("PATIENT_DATA_MODE", "true")
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        cuid = client.get("/cases", headers=self._h(["researchers"])).json()["cases"][0]["case_uid"]
+        cuid = client.get("/cases", headers=self._h(["triage-nurses"])).json()["cases"][0]["case_uid"]
         r = client.post(f"/cases/{cuid}/reviews", json={"review_status": "ACCEPTED_AS_PRESENTED", "review_comment": "x"}, headers=self._h(["researchers"]))
         assert r.status_code == 403
 
@@ -230,13 +230,11 @@ class TestRbacAcrossRoutes:
 
 
 class TestDemoModeStillEnforcesRbac:
-    def test_demo_stub_can_view_but_not_submit_review(self, monkeypatch):
-        for v in ["PATIENT_DATA_MODE", "AUTH_REQUIRED", "TRUSTED_AUTH_PROXY"]:
+    def test_unselected_stub_cannot_view_or_submit_review(self, monkeypatch):
+        for v in ["PATIENT_DATA_MODE", "AUTH_REQUIRED", "TRUSTED_AUTH_PROXY", "DEMO_ROLE"]:
             monkeypatch.delenv(v, raising=False)
-        # demo stub is a researcher: can view cases
-        assert client.get("/cases").status_code == 200
-        # but cannot submit a clinical review
-        cuid = client.get("/cases").json()["cases"][0]["case_uid"]
+        assert client.get("/cases").status_code == 403
+        cuid = client.get("/cases", headers={"X-Demo-Role": "triage_nurse"}).json()["cases"][0]["case_uid"]
         assert client.post(f"/cases/{cuid}/reviews", json={"review_status": "ACCEPTED_AS_PRESENTED", "review_comment": "x"}).status_code == 403
 
     def test_auth_session_reports_backend_permissions(self, monkeypatch):
@@ -328,7 +326,7 @@ class TestDemoModeStillEnforcesRbac:
         for v in ["PATIENT_DATA_MODE", "AUTH_REQUIRED", "TRUSTED_AUTH_PROXY"]:
             monkeypatch.delenv(v, raising=False)
         monkeypatch.setenv("LOCAL_CREDENTIALED_RESEARCH", "true")
-        monkeypatch.setenv("LOCAL_RESEARCH_ROLE", "researcher")
+        monkeypatch.setenv("LOCAL_RESEARCH_ROLE", "governance_auditor")
         monkeypatch.setenv("BACKEND_BIND_HOST", "127.0.0.1")
         monkeypatch.setenv("PSEUDONYM_SECRET", "test-local-secret")
         monkeypatch.setenv("LOCAL_CREDENTIALED_OUTPUT_DIR", str(tmp_path / "out"))
@@ -341,9 +339,9 @@ class TestDemoModeStillEnforcesRbac:
         assert payload["source"] == "local_fixed_role"
         assert "LOCAL_RESEARCH_ROLE" in payload["local_role_change_instruction"]
         assert "Role switching disabled" in payload["demo_role_switcher_reason"]
-        assert payload["roles"] == ["researcher"]
+        assert payload["roles"] == ["governance_auditor"]
         assert "can_run_triage_assessment" not in payload["permissions"]
-        assert "audit_dashboard" not in payload["visible_tabs"]
+        assert "audit_dashboard" in payload["visible_tabs"]
         assert "model_performance" in payload["visible_tabs"]
         assert "cost_runtime" not in payload["visible_tabs"]
         assert "followup_comparison" not in payload["visible_tabs"]
@@ -440,7 +438,10 @@ class TestDemoModeStillEnforcesRbac:
             json={"question": "What roles exist and what can each role do?"},
         )
         assert roles.status_code == 200
-        assert "ED Nurse" in roles.json()["answer"]
+        assert "ED Consultant" in roles.json()["answer"]
+        assert "Triage Nurse" in roles.json()["answer"]
+        assert "ED Nurse" not in roles.json()["answer"]
+        assert "Researcher" not in roles.json()["answer"]
         assert "Retired historical role values" in roles.json()["answer"]
 
     def test_trusted_proxy_without_principal_does_not_fall_back_to_stub(self, monkeypatch):

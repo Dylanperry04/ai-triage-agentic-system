@@ -61,8 +61,8 @@ def _repository(tmp_path, kind):
     return repository
 
 
-def test_information_request_creates_durable_ed_nurse_notification(tmp_path):
-    """Information requests create one durable notification for ED nursing staff."""
+def test_information_request_creates_durable_triage_nurse_notification(tmp_path):
+    """Information requests create one durable notification for the Triage Nurse."""
     settings = _settings(tmp_path)
     repository = SQLiteNotificationRepository(settings.sqlite_path)
 
@@ -85,7 +85,7 @@ def test_information_request_creates_durable_ed_nurse_notification(tmp_path):
     assert result["notifications_created"] == 1
 
     visible = repository.list_notifications(
-        roles=["ed_nurse"], user_id="reader", limit=30
+        roles=["triage_nurse"], user_id="reader", limit=30
     )
     assert len(visible) == 1
     assert visible[0]["kind"] == "information_request"

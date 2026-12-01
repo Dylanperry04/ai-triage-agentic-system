@@ -9,6 +9,17 @@ from app.rules.mts_catalog import CHARTS, SOURCE, VERSION, catalog_hash, propose
 from app.schemas.mts import MTSChecklist
 
 
+MEASURED_DISCRIMINATOR_FIELDS = {
+    "low_spo2": ("o2sat", "on_supplemental_oxygen"),
+    "very_low_spo2": ("o2sat", "on_supplemental_oxygen"),
+    "low_pefr": ("pefr_measured", "pefr_expected"),
+    "very_low_pefr": ("pefr_measured", "pefr_expected"),
+    "hot": ("temperature",),
+    "very_hot": ("temperature",),
+    "warm": ("temperature",),
+}
+
+
 def _measured_predicate(rule_id, observations):
     """Only actually assessed measurements, with the book's required context.
 
@@ -18,21 +29,22 @@ def _measured_predicate(rule_id, observations):
     def value(key):
         observation = observations.get(key) or {}
         return observation.get("value") if observation.get("state") == "assessed" else None
+    fields = list(MEASURED_DISCRIMINATOR_FIELDS.get(rule_id, ()))
     temperature = value("temperature")
     if rule_id in ("hot", "very_hot", "warm") and temperature is not None:
         threshold = {"hot": 38.5, "very_hot": 41, "warm": 37.5}[rule_id]
         matched = temperature > threshold if rule_id == "warm" else temperature >= threshold
-        return matched, {"fields": ["temperature"], "operator": ">" if rule_id == "warm" else ">=", "threshold": threshold, "unit": "C"}
+        return matched, {"fields": fields, "operator": ">" if rule_id == "warm" else ">=", "threshold": threshold, "unit": "C"}
     saturation, oxygen = value("o2sat"), value("on_supplemental_oxygen")
     if rule_id in ("low_spo2", "very_low_spo2") and saturation is not None and oxygen is not None:
         threshold = 95 if oxygen or rule_id == "low_spo2" else 92
         matched = saturation < threshold and (rule_id != "low_spo2" or oxygen is False)
-        return matched, {"fields": ["o2sat", "on_supplemental_oxygen"], "operator": "<", "threshold": threshold,
+        return matched, {"fields": fields, "operator": "<", "threshold": threshold,
                          "unit": "%", "oxygen_therapy": oxygen, "requires_room_air": rule_id == "low_spo2"}
     measured, expected = value("pefr_measured"), value("pefr_expected")
     if rule_id in ("low_pefr", "very_low_pefr") and measured is not None and expected is not None:
         threshold = .33 if rule_id == "very_low_pefr" else .5
-        return measured / expected < threshold, {"fields": ["pefr_measured", "pefr_expected"], "operator": "<",
+        return measured / expected < threshold, {"fields": fields, "operator": "<",
                                                 "ratio_threshold": threshold, "observed_ratio": measured / expected}
     return None, None
 

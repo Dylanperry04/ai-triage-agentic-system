@@ -8,7 +8,7 @@ import MTSTrace from "../MTSTrace.jsx";
 const toneFor = (a) => /DENIED/i.test(a) ? { c: T.red, bg: T.red50, b: "#EFC5D1" } : /overrid/i.test(a) ? { c: "#8A4B00", bg: T.yellow50, b: "#EEDD9A" } : /escalat/i.test(a) ? { c: T.red, bg: T.red50, b: "#EFC5D1" } : { c: T.slate, bg: "#F1F4F5", b: T.borderSoft };
 const fmtAt = (x) => String(x || "").replace("T", " ").slice(0, 16);
 
-const ROLES = ["", "ed_nurse", "triage_nurse", "ed_doctor", "researcher", "security_admin", "governance_auditor"];
+const ROLES = ["", "triage_nurse", "ed_doctor", "security_admin", "governance_auditor"];
 const DECISIONS = ["", "ACCEPTED_AS_PRESENTED", "OVERRIDDEN", "REQUEST_MORE_INFORMATION", "ESCALATION_REQUIRED", "ESCALATION_CONFIRMED", "ESCALATION_RESOLVED", "DISCHARGED", "CASE_CLOSED", "UNCERTAIN"];
 const ESCALATIONS = ["", "requested", "pending", "confirmed", "resolved", "rejected", "closed"];
 const RANGES = [["24h", 1], ["7d", 7], ["30d", 30], ["all", null]];

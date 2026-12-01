@@ -55,7 +55,7 @@ def _clean_env(monkeypatch, tmp_path):
 
 class TestCaseUidRouting:
     def test_list_cases_uids_are_pseudonymous(self):
-        r = client.get("/cases")
+        r = client.get("/cases", headers={"X-Demo-Role": "triage_nurse"})
         assert r.status_code == 200
         cases = r.json()["cases"]
         assert cases, "expected some KTAS cases"
@@ -194,14 +194,16 @@ class TestCaseUidRouting:
         assert r_ma.json()["status"] == "NOT_CONFIGURED"
 
     def test_unknown_case_uid_404(self):
-        assert client.get("/cases/kaggle-ktas~deadbeefdead").status_code == 404
+        assert client.get("/cases/kaggle-ktas~deadbeefdead", headers={"X-Demo-Role": "triage_nurse"}).status_code == 404
 
 
 class TestRbacOnCaseRoutes:
-    def test_researcher_no_clinical_content(self):
-        # demo stub is researcher; list returns cases but without clinical body
-        first = client.get("/cases").json()["cases"][0]
-        assert "case" not in first              # no clinical content for researcher
+    @pytest.mark.parametrize("role", ["ed_nurse", "researcher"])
+    def test_retired_role_cannot_list_or_read_clinical_cases(self, role):
+        cuid = client.get("/cases", headers={"X-Demo-Role": "triage_nurse"}).json()["cases"][0]["case_uid"]
+        headers = {"X-Demo-Role": role}
+        assert client.get("/cases", headers=headers).status_code == 403
+        assert client.get(f"/cases/{cuid}", headers=headers).status_code == 403
 
     def test_clinician_gets_clinical_content(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
@@ -216,8 +218,9 @@ class TestRbacOnCaseRoutes:
         assert "stay_id" not in _json.dumps(first)
 
     def test_researcher_cannot_submit_review(self, monkeypatch):
-        cuid = client.get("/cases").json()["cases"][0]["case_uid"]
+        cuid = client.get("/cases", headers={"X-Demo-Role": "triage_nurse"}).json()["cases"][0]["case_uid"]
         r = client.post(f"/cases/{cuid}/reviews",
+                        headers={"X-Demo-Role": "researcher"},
                         json={"review_status": "ACCEPTED_AS_PRESENTED",
             "assessment_exception_reason": "Test fixture: incomplete observations acknowledged", "review_comment": "x"})
         assert r.status_code == 403            # researcher lacks submit_review
@@ -360,7 +363,7 @@ class TestRbacOnCaseRoutes:
 
     def test_followup_deterioration_returns_to_clinical_reviewer_without_auto_escalation(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
 
         class _Workflow:
@@ -401,25 +404,23 @@ class TestRbacOnCaseRoutes:
         )
         assert r.status_code == 200
         payload = r.json()
-        assert payload["ai_advisory_visible"] is False
-        assert "change_direction" not in payload
-        assert "previous_acuity" not in payload
-        assert "new_acuity" not in payload
+        assert payload["ai_advisory_visible"] is True
+        assert payload["change_direction"] == "escalation"
+        assert payload["previous_acuity"] == 3
+        assert payload["new_acuity"] == 2
         assert payload["review_target_role"] == "triage_nurse"
         assert payload["workflow_state"]["reassessment_target_role"] == "triage_nurse"
-        assert "advisory_trend" not in payload["workflow_state"]
-        assert "latest_workflow_run_id" not in payload["workflow_state"]
+        assert payload["workflow_state"]["advisory_trend"] == "deteriorating"
+        assert payload["workflow_state"]["latest_workflow_run_id"]
 
         from app.config import settings
         assert (settings.processed_dir / "workflow_reruns.jsonl").exists()
         refreshed = client.get(f"/cases/{cuid}", headers=headers).json()
         assert refreshed["workflow_state"].get("escalation_required") is not True
-        assert "latest_workflow_run_id" not in refreshed["workflow_state"]
-        triage_headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
-        triage_view = client.get(f"/cases/{cuid}", headers=triage_headers).json()
+        triage_view = refreshed
         assert triage_view["workflow_state"]["latest_workflow_run_id"]
         assert triage_view["workflow_state"]["assessment_run_by_role"] == "system"
-        assert triage_view["workflow_state"]["assessment_triggered_by_role"] == "ed_nurse"
+        assert triage_view["workflow_state"]["assessment_triggered_by_role"] == "triage_nurse"
         assert triage_view["workflow_state"]["assessment_execution_mode"] == (
             "automatic_followup_after_observations"
         )
@@ -431,12 +432,11 @@ class TestRbacOnCaseRoutes:
         )
         assert automatic.performed_by_role == "system"
         assert automatic.performed_by_actor_type == "system"
-        assert automatic.assessment_triggered_by_role == "ed_nurse"
+        assert automatic.assessment_triggered_by_role == "triage_nurse"
 
     def test_repeat_observations_reopen_an_accepted_case_on_the_new_exact_run(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
         triage_headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
-        ed_nurse_headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
         cuid = client.get("/cases", headers=triage_headers).json()["cases"][0]["case_uid"]
         original_run = _run_assessment(cuid, triage_headers)
         accepted = client.post(
@@ -451,11 +451,11 @@ class TestRbacOnCaseRoutes:
         assert accepted.status_code == 200
 
         followup = client.post(
-            f"/cases/{cuid}/followups", headers=ed_nurse_headers,
+            f"/cases/{cuid}/followups", headers=triage_headers,
             json={"updated_vitals": {"pain": 5}},
         )
         assert followup.status_code == 200
-        assert followup.json()["ai_advisory_visible"] is False
+        assert followup.json()["ai_advisory_visible"] is True
 
         triage_view = client.get(f"/cases/{cuid}", headers=triage_headers).json()
         state = triage_view["workflow_state"]
@@ -664,14 +664,14 @@ class TestRbacOnCaseRoutes:
 
         followup = client.post(
             f"/cases/{cuid}/followups",
-            headers={"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])},
+            headers={"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])},
             json={"updated_vitals": {"heartrate": 90}},
         )
         assert followup.status_code == 409
 
     def test_overdue_vitals_alert_can_be_created_once_and_acknowledged(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
         from app.config import settings
         from app.storage.case_state_repository import append_case_state
@@ -704,7 +704,7 @@ class TestRbacOnCaseRoutes:
 
     def test_overdue_vitals_sweep_creates_due_alert_without_case_button(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
         from app.config import settings
         from app.storage.case_state_repository import append_case_state
@@ -727,7 +727,7 @@ class TestRbacOnCaseRoutes:
 
     def test_overdue_vitals_acknowledge_requires_active_alert(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
 
         ack = client.post(f"/cases/{cuid}/vitals/acknowledge-overdue", headers=headers)
@@ -736,7 +736,7 @@ class TestRbacOnCaseRoutes:
 
     def test_overdue_vitals_alert_rejects_fresh_vitals_clock(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
         from datetime import datetime, timezone
         from app.config import settings
@@ -757,7 +757,7 @@ class TestRbacOnCaseRoutes:
 
     def test_followup_updated_vitals_are_visible_on_subsequent_case_read(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
 
         r = client.post(
@@ -773,7 +773,7 @@ class TestRbacOnCaseRoutes:
         assert refreshed.json()["triage"]["heartrate"] == 140
 
     def test_followup_additional_info_and_scan_metadata_persist(self, monkeypatch, tmp_path):
-        headers = {"X-Demo-Role": "ed_nurse"}
+        headers = {"X-Demo-Role": "triage_nurse"}
         cuid = client.get("/cases", headers=headers).json()["cases"][0]["case_uid"]
         monkeypatch.setenv("ACCESS_AUDIT_DIR", str(tmp_path))
         monkeypatch.setattr("app.config.settings.processed_dir", tmp_path)

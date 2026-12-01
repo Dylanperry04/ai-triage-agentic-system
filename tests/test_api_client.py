@@ -133,8 +133,10 @@ def test_free_text_chatbot_client_disabled_by_default(monkeypatch):
     assert exc.value.status_code == 403
 
 
-def test_researcher_review_raises_403():
+def test_retired_researcher_review_raises_403(monkeypatch):
+    monkeypatch.setenv("DEMO_ROLE", "triage_nurse")
     cuid = api_client.list_cases()["cases"][0]["case_uid"]
+    monkeypatch.setenv("DEMO_ROLE", "researcher")
     with pytest.raises(api_client.BackendError) as e:
         api_client.submit_review(cuid, {"review_status": "ACCEPTED_AS_PRESENTED",
             "assessment_exception_reason": "Test fixture: incomplete observations acknowledged",
@@ -156,7 +158,7 @@ def test_demo_role_env_lets_nurse_submit(monkeypatch):
 
 
 def test_overdue_vitals_client_wrappers(monkeypatch):
-    monkeypatch.setenv("DEMO_ROLE", "ed_nurse")
+    monkeypatch.setenv("DEMO_ROLE", "triage_nurse")
     cuid = api_client.list_cases()["cases"][0]["case_uid"]
     from app.config import settings
     from app.storage.case_state_repository import append_case_state

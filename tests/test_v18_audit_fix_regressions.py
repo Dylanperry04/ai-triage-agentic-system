@@ -228,9 +228,9 @@ class TestSweepPermission:
         r = client.post("/workflow/overdue-vitals/sweep", headers=headers)
         assert r.status_code == 403
 
-    def test_ed_nurse_can_trigger_overdue_observation_sweep(self, monkeypatch):
+    def test_triage_nurse_can_trigger_overdue_observation_sweep(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         r = client.post("/workflow/overdue-vitals/sweep", headers=headers)
         assert r.status_code == 200
 
@@ -294,7 +294,7 @@ class TestFollowupRejectsImpossibleVitals:
 
     def test_zero_perfusing_vitals_rejected(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         for vital in ("heartrate", "resprate", "o2sat", "sbp", "dbp"):
             r = client.post(f"/cases/{cuid}/followups", headers=headers,
@@ -303,7 +303,7 @@ class TestFollowupRejectsImpossibleVitals:
 
     def test_pain_zero_still_valid(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         # Pain 0 (no pain) is a real observation and must be accepted.
         r = client.post(f"/cases/{cuid}/followups", headers=headers,
@@ -312,7 +312,7 @@ class TestFollowupRejectsImpossibleVitals:
 
     def test_survivable_low_vitals_still_accepted(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         # Genuine peri-arrest physiology must still be enterable.
         r = client.post(f"/cases/{cuid}/followups", headers=headers,
@@ -326,7 +326,7 @@ class TestScanMetadataRejectsBlankFilename:
 
     def test_whitespace_only_filename_rejected(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         r = client.post(f"/cases/{cuid}/followups", headers=headers,
                         json={"scan_uploads": [{"filename": "   "}]})
@@ -334,7 +334,7 @@ class TestScanMetadataRejectsBlankFilename:
 
     def test_named_scan_metadata_accepted(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         r = client.post(f"/cases/{cuid}/followups", headers=headers,
                         json={"updated_context": "CXR reviewed.",
@@ -343,7 +343,7 @@ class TestScanMetadataRejectsBlankFilename:
 
     def test_supporting_upload_stores_bytes_and_returns_metadata(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         r = client.post(
             f"/cases/{cuid}/supporting-uploads",
@@ -424,7 +424,7 @@ class TestReassessmentSemanticsAreHonest:
 
     def test_context_only_reports_not_scored(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         r = client.post(f"/cases/{cuid}/followups", headers=headers, json={
             "updated_context": "Collateral history from family; patient usually independent.",
@@ -436,7 +436,7 @@ class TestReassessmentSemanticsAreHonest:
 
     def test_vitals_change_reports_recomputed(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
-        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"])}
+        headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])}
         cuid = self._uid(headers)
         r = client.post(f"/cases/{cuid}/followups", headers=headers, json={
             "updated_vitals": {"heartrate": 130},
@@ -502,11 +502,10 @@ class TestMultiAgentAcuityExplanationForClinicians:
         assert r.json()["multiagent"] is True
 
     def test_researcher_cannot_get_multiagent_explanation(self, monkeypatch):
-        # Researcher works with aggregate/model evidence, not per-case clinical
-        # explanation — must NOT have the case-acuity explanation permission.
+        # A retired role cannot read per-case explanations.
         monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
         headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["researchers"])}
-        cuid = self._uid(headers)
+        cuid = self._uid({"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"])})
         r = client.post(f"/cases/{cuid}/multiagent-explanations", headers=headers, json={})
         assert r.status_code == 403
 

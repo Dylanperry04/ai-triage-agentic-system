@@ -5,6 +5,7 @@ import math
 
 from app.rules.discriminators import VITAL_DISCRIMINATORS, _OPERATORS
 from app.rules.mts_catalog import CHARTS
+from app.rules.mts_presentation import checklist_status_sentence, describe_mts_checklist
 
 
 _VITAL_MEASUREMENTS = {
@@ -24,6 +25,7 @@ class ExplanationFact:
     text: str
     links: tuple[tuple[str, str], ...]
     required: bool = True
+    checklist_summary: dict | None = None
 
 
 def _priority(value):
@@ -236,12 +238,19 @@ def recorded_decision_facts(evidence, model_drivers=None) -> dict[str, Explanati
         or pathway.get("affects_displayed_acuity") is not mts_applied
     ):
         raise ValueError("The recorded pathway disagrees with the applied decision stages")
-    if mts.get("status") == "conflicting_observations_require_resolution":
-        facts["checklist"] = ExplanationFact("The MTS checklist contains conflicting observations.",
-                                              (("mts_status", "/mts_assessment/status"),))
-    elif mts.get("status") == "awaiting_nurse_checklist" or mts.get("assessment_complete") is False:
-        facts["checklist"] = ExplanationFact("The saved MTS checklist was incomplete.",
-                                              (("mts_status", "/mts_assessment/status"),))
+    summary = describe_mts_checklist(mts)
+    if summary:
+        links = [("mts_status", "/mts_assessment/status")]
+        if summary["pending_discriminators"]:
+            if summary.get("confirm_flowchart"):
+                links.append(("proposed_flowchart", "/mts_assessment/flowchart_proposal"))
+                links.append(("catalog", "/mts_assessment/catalog_sha256"))
+            else:
+                for field in ("unresolved_discriminators", "conflicting_observations"):
+                    if mts.get(field):
+                        links.append(("pending_mts_input", f"/mts_assessment/{field}"))
+        facts["checklist"] = ExplanationFact(checklist_status_sentence(summary), tuple(links),
+                                              checklist_summary=summary)
     return facts
 
 
@@ -254,6 +263,6 @@ def render_recorded_explanation(facts: dict[str, ExplanationFact], selected: lis
         # Render in clinical sequence even if the team lists the facts out of order.
         facts = {key: fact for key, fact in facts.items() if key in selected}
     return (
-        " ".join([*(fact.text for fact in facts.values()), "Clinician review is required."]),
+        " ".join(fact.text for fact in facts.values()),
         [{"claim": claim, "path": path} for fact in facts.values() for claim, path in fact.links],
     )

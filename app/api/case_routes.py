@@ -37,7 +37,8 @@ from pydantic import BaseModel, Field, field_validator
 from app.api.auth_dependencies import requires, get_auth_context
 from app.api import case_resolver
 from app.security import authz
-from app.security.identity import AuthContext
+from app.security.identity import AuthContext, clinical_attribution_role
+from app.notifications.models import OBSERVATION_TARGET_ROLE, current_notification_target
 from app.schemas.internal import EDTriageCase
 from app.agents.orchestrator import run_workflow
 
@@ -153,8 +154,6 @@ def _parse_utc_dt(value: Any) -> datetime | None:
 
 
 def _primary_role(ctx: AuthContext, permission: str | None = None) -> Optional[str]:
-    from app.security.identity import clinical_attribution_role
-
     return clinical_attribution_role(ctx, permission)
 
 
@@ -316,12 +315,12 @@ def _require_review_action_authorised(
         if "triage_nurse" in roles and active and "security_admin" not in roles:
             raise HTTPException(
                 status_code=403,
-                detail="An active escalation requires the ED Doctor's final acuity decision.",
+                detail="An active escalation requires the ED Consultant's final acuity decision.",
             )
         if "ed_doctor" in roles and not active and "security_admin" not in roles:
             raise HTTPException(
                 status_code=409,
-                detail="ED Doctor final acuity actions require an active escalation.",
+                detail="ED Consultant final acuity actions require an active escalation.",
             )
 
 
@@ -409,7 +408,7 @@ def _merge_workflow_state(
         # Clear a stale "request more information" so an accepted/overridden
         # case does not carry a dangling info request, and make sure the
         # escalation reads as resolved rather than still-requested.
-        for stale in ("requested_fields", "requesting_role", "request_timestamp"):
+        for stale in ("requested_fields", "requesting_role", "request_timestamp", "information_request_note"):
             merged.pop(stale, None)
         if _active_escalation_exists(previous):
             merged["escalation_required"] = False
@@ -529,19 +528,6 @@ def _vitals_reference_changed_since_ack(
     return abs((clock_dt - ack_ref).total_seconds()) > 1.0
 
 
-def _notification_target_role(
-    ctx: AuthContext,
-    workflow_state: Dict[str, Any],
-) -> str:
-    del ctx, workflow_state
-    return "ed_nurse"
-
-
-def _notification_target_role_for_state(workflow_state: Dict[str, Any]) -> str:
-    del workflow_state
-    return "ed_nurse"
-
-
 def _canonical_escalation_target(value: Optional[str]) -> Optional[str]:
     if value is None or str(value).strip() == "":
         return None
@@ -583,7 +569,7 @@ def _overdue_vitals_alert_update(
     if not _vitals_reference_changed_since_ack(previous_state, clock_dt):
         return None, "already_acknowledged_for_current_clock", elapsed_minutes
     now = now_dt.isoformat()
-    responsible_role = _notification_target_role_for_state(previous_state)
+    responsible_role = OBSERVATION_TARGET_ROLE
     return {
         "case_uid": rc.case_uid,
         "source_dataset": rc.source_dataset,
@@ -725,16 +711,15 @@ _AI_WORKFLOW_STATE_FIELDS = {
 def _workflow_state_for_caller(
     state: Dict[str, Any], ctx: AuthContext,
 ) -> Dict[str, Any]:
-    """Apply the AI-review permission to operational case responses.
-
-    An ED Nurse needs the case status, requested fields and observation clock,
-    but must not receive the model estimate merely because saving observations
-    automatically creates the next assessment for the reviewing clinician.
-    """
+    """Apply clinical-content and AI-review permissions to operational case responses."""
+    filtered = dict(state or {})
+    if not authz.has_permission(ctx, authz.PERM_VIEW_CLINICAL_CONTENT):
+        filtered.pop("supporting_information", None)
+        filtered.pop("information_request_note", None)
     if authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION):
-        return dict(state or {})
+        return filtered
     return {
-        key: value for key, value in dict(state or {}).items()
+        key: value for key, value in filtered.items()
         if key not in _AI_WORKFLOW_STATE_FIELDS
     }
 
@@ -996,7 +981,7 @@ def workflow_queue(
             "last_vitals_updated_at": state.get("last_vitals_updated_at"),
             "last_vitals_checked_at": state.get("last_vitals_checked_at"),
             "overdue_vitals_alert_active": bool(state.get("overdue_vitals_alert_active")),
-            "notification_target_role": state.get("notification_target_role"),
+            "notification_target_role": current_notification_target(state.get("notification_target_role")),
             "information_response_received_at": state.get(
                 "information_response_received_at"
             ),
@@ -1170,7 +1155,6 @@ def run_assessment(case_uid: str,
             "assessment_new_system_acuity": system_acuity,
             "assessment_run_by_role": _rec.performed_by_role if prefer_saved else _primary_role(ctx),
             "assessment_execution_mode": _rec.assessment_execution_mode,
-            "reassessment_notification_pending": False,
             **_actor_identity(ctx),
         },
     ))
@@ -1182,10 +1166,11 @@ def run_assessment(case_uid: str,
     return out
 
 
-def _attribute_automatic_assessment(record, ctx: AuthContext, mode: str, display_name: str) -> None:
+def _attribute_automatic_assessment(record, ctx: AuthContext, mode: str, display_name: str,
+                                   trigger_permission: str = authz.PERM_RUN_TRIAGE_ASSESSMENT) -> None:
     record.assessment_triggered_by_user_id = record.performed_by_user_id
     record.assessment_triggered_by_display_name = record.performed_by_display_name
-    record.assessment_triggered_by_role = _primary_role(ctx)
+    record.assessment_triggered_by_role = _primary_role(ctx, trigger_permission)
     record.assessment_triggered_by_identity_verified = record.performed_by_identity_verified
     record.assessment_trigger_auth_source = record.auth_source
     record.performed_by_user_id = "alter-system"
@@ -1525,12 +1510,14 @@ def _review_workflow_state(
             "uncertain_by_role": role,
         })
     if status == "REQUEST_MORE_INFORMATION":
+        from app.security.redaction import redact_text
         state.update({
             "case_status": "request_more_info",
             "review_status": "information_requested",
             "requested_fields": list(body.requested_fields or []),
             "requesting_role": role,
             "request_timestamp": now,
+            "information_request_note": redact_text(body.review_comment or ""),
             "information_response_received_at": None,
             "information_response_by_role": None,
         })
@@ -1789,7 +1776,7 @@ def submit_review(case_uid: str, body: ReviewBody,
             completion_status = mts_trace.get("status", "awaiting_nurse_checklist")
             complete = mts_trace.get("assessment_complete", completion_status == "research_category_requires_clinician_review")
             if not complete and len((body.assessment_exception_reason or "").strip()) < 5:
-                raise HTTPException(422, "MTS assessment is incomplete or conflicting. Complete it or record a deliberate assessment exception reason (at least 5 characters). Urgent escalation remains available.")
+                raise HTTPException(422, "MTS assessment is pending input. Resolve the outstanding findings or record an assessment exception reason (at least 5 characters). Urgent escalation remains available.")
         if system_acuity is None:
             raise HTTPException(status_code=409, detail="the linked assessment has no usable system acuity")
         final_acuity = system_acuity
@@ -2111,6 +2098,11 @@ def _run_followup_workflows(
             triage["temperature_unit"] = "F"
     if updated_complaint:
         triage["chiefcomplaint"] = updated_complaint
+    if updated_vitals or updated_complaint:
+        # A structured change supersedes the earlier checklist. The new
+        # assessment and the persisted case must agree on which evidence is current.
+        for field in ("mts_checklist", "mts_checklist_revision", "mts_observation_provenance", "mts_recording_metadata"):
+            new_case_dict.pop(field, None)
     new_case_dict["triage"] = triage
     new_result = run_workflow(EDTriageCase(**new_case_dict), include_llm_explanation=False)
     return prev_result, new_result, _changed_vital_summary(base_case_dict, updated_vitals)
@@ -2198,11 +2190,8 @@ async def upload_supporting_scan(
 def followup_case(case_uid: str, body: FollowupBody,
                   ctx: AuthContext = Depends(requires(authz.PERM_VIEW_CASE, "followup_case_identity"))):
     if body.updated_vitals:
-        if not authz.has_permission(ctx, authz.PERM_RECORD_MTS_CHECKLIST):
-            _require_action_permission(
-                ctx, authz.PERM_UPDATE_VITALS, "update_vitals", case_uid=case_uid,
-            )
-    if body.scan_uploads or ((body.updated_complaint or body.updated_context) and not authz.has_permission(ctx, authz.PERM_RECORD_MTS_CHECKLIST)):
+        _require_action_permission(ctx, authz.PERM_UPDATE_VITALS, "update_vitals", case_uid=case_uid)
+    if body.scan_uploads or body.updated_complaint or body.updated_context:
         _require_action_permission(
             ctx,
             authz.PERM_PROVIDE_REQUESTED_INFORMATION,
@@ -2229,7 +2218,7 @@ def followup_case(case_uid: str, body: FollowupBody,
     )
     # The automatic recomputation caused by new observations is a real model
     # assessment. Persist its exact UHL input row and make it the current linked
-    # run, otherwise the next Triage Nurse / ED Doctor action would be attached
+    # run, otherwise the next Triage Nurse or ED Consultant action would be attached
     # to the stale pre-observation assessment.
     import uuid as _uuid
     from datetime import datetime, timezone
@@ -2242,10 +2231,10 @@ def followup_case(case_uid: str, body: FollowupBody,
     new_run_record = build_workflow_run_record(
         new_result, new_workflow_run_id, now, ctx=ctx,
     )
-    # The ED Nurse performed the observation update; ALTER automatically ran
-    # the dependent advisory. Preserve both facts instead of attributing the
-    # protected assessment action to a role that cannot run assessments.
-    _attribute_automatic_assessment(new_run_record, ctx, "automatic_followup_after_observations", "ALTER automatic reassessment")
+    observation_permission = authz.PERM_UPDATE_VITALS if body.updated_vitals else authz.PERM_PROVIDE_REQUESTED_INFORMATION
+    actor_role = _primary_role(ctx, observation_permission)
+    _attribute_automatic_assessment(new_run_record, ctx, "automatic_followup_after_observations",
+                                    "ALTER automatic reassessment", observation_permission)
     try:
         append_workflow_run(
             _settings.processed_dir / "workflow_runs.jsonl", new_run_record,
@@ -2290,10 +2279,7 @@ def followup_case(case_uid: str, body: FollowupBody,
         "reassessment_note": (
             "Acuity recomputed from updated vitals/complaint."
             if recomputed
-            else "Clinical context and any scan metadata were recorded with the "
-                 "case for the reviewing clinician. They do not by themselves "
-                 "recompute the acuity — the category above is unchanged from the "
-                 "current triage-time inputs."
+            else "Supporting observations or test results were recorded. The displayed acuity uses the current structured triage inputs."
         ),
     }
     safe_dto.assert_no_raw_identifiers(out)
@@ -2329,7 +2315,7 @@ def followup_case(case_uid: str, body: FollowupBody,
             performed_by_display_name=(
                 getattr(ctx, "display_name", None) or getattr(ctx, "user_id", None)
             ),
-            performed_by_role=_primary_role(ctx),
+            performed_by_role=actor_role,
             performed_by_identity_verified=bool(getattr(ctx, "authenticated", False))
             and not bool(getattr(ctx, "is_demo_stub", False)),
             auth_source=getattr(ctx, "source", None))
@@ -2363,14 +2349,13 @@ def followup_case(case_uid: str, body: FollowupBody,
         ),
         "latest_model_version": new_run_record.model_version,
         "latest_model_sha256": new_run_record.model_sha256,
+        "mts_checklist_requires_assessment": False,
         "assessment_run_by_role": "system",
-        "assessment_triggered_by_role": _primary_role(ctx),
+        "assessment_triggered_by_role": actor_role,
         "assessment_execution_mode": "automatic_followup_after_observations",
         "changed_fields": changed_fields,
         "changed_vitals": changed_vitals,
         "additional_information": out["additional_information"],
-        "information_response_received_at": now,
-        "information_response_by_role": _primary_role(ctx),
         "reassessment_target_role": reassessment_target,
         "reassessment_notification_pending": True,
         "advisory_trend": (
@@ -2399,11 +2384,17 @@ def followup_case(case_uid: str, body: FollowupBody,
             latest_triage_updates["temperature_unit"] = "F"
     if body.updated_complaint:
         latest_triage_updates["chiefcomplaint"] = body.updated_complaint
-    if latest_triage_updates:
+    if recomputed:
         workflow_state_payload.update({
             "latest_triage_updates": latest_triage_updates,
             "latest_triage_updates_at": now,
         })
+    if body.updated_context:
+        from app.security.redaction import redact_text
+        workflow_state_payload["supporting_information"] = {
+            "note": redact_text(body.updated_context),
+            "recorded_at": now,
+        }
     if body.scan_uploads:
         workflow_state_payload["scan_uploads"] = body.scan_uploads
     from app.services.observation_update import observation_transition
@@ -2425,14 +2416,10 @@ def followup_case(case_uid: str, body: FollowupBody,
         })
     else:
         out["advisory_deteriorated"] = advisory_deteriorated
-        out["review_target_role"] = reassessment_target
         out["workflow_state"] = workflow_state
+    out["review_target_role"] = workflow_state.get("reassessment_target_role") or reassessment_target
     if not authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION):
-        # Saving observations may automatically calculate the next advisory so
-        # it is ready for the Triage Nurse/ED Doctor, but that does not grant the
-        # ED Nurse permission to see the model result. Return an observations-
-        # only receipt while keeping the exact run and estimate in the protected
-        # workflow state for the reviewing clinician.
+        # A save permission does not itself grant access to the model evidence.
         for key in (
             "previous_acuity", "previous_manchester_equivalent", "new_acuity",
             "new_manchester_equivalent", "change", "change_direction",
@@ -2444,7 +2431,7 @@ def followup_case(case_uid: str, body: FollowupBody,
         out["ai_advisory_visible"] = False
         out["result_summary"] = (
             "Observations saved. The automatic reassessment is ready for the "
-            + ("ED Doctor." if reassessment_target == "ed_doctor" else "Triage Nurse.")
+            + ("ED Consultant." if reassessment_target == "ed_doctor" else "Triage Nurse.")
         )
     else:
         out["ai_advisory_visible"] = True
@@ -2615,10 +2602,10 @@ def acknowledge_overdue_vitals_event(
     # silence a notification addressed to a different role, and the staff member
     # actually responsible would never see it. Enforce the target the sweeper
     # recorded; only clear it if you are who it was raised for.
-    target_role = _text_or_empty(
+    target_role = current_notification_target(
         previous_state.get("notification_target_role") or durable_target_role
     )
-    actor_role = _primary_role(ctx) or ""
+    actor_role = clinical_attribution_role(ctx, authz.PERM_ACKNOWLEDGE_OVERDUE_VITALS)
     if target_role and actor_role != target_role:
         raise HTTPException(
             status_code=403,

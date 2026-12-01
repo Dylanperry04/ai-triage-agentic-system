@@ -102,7 +102,7 @@ def test_explanation_attributes_the_threshold_and_both_urgency_changes_to_their_
     assert "raised the recommendation to Acuity 2 after the recorded checks matched for oxygen saturation 87.1%" in text
     assert "raised the recommendation to Acuity 1 after recording shock" in text
     assert "airway compromise" not in text
-    assert "checklist was incomplete" in text
+    assert "MTS checklist pending" in text
     assert text.count("Acuity 1") == 1
     assert {"claim": "mts_finding", "path": "/mts_assessment/executed_rules/1"} in links
 
@@ -178,7 +178,7 @@ def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monk
     assert "already more urgent than Acuity 2" in out["final_explanation"]
     assert "oxygen saturation 87.1%" in out["final_explanation"]
     assert "The case observations are missing" not in out["final_explanation"]
-    assert "checklist was incomplete" in out["final_explanation"]
+    assert "MTS checklist pending" in out["final_explanation"]
     assert out["workflow_run_id"] == "old-run"
 
 

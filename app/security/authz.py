@@ -74,27 +74,18 @@ ALL_PERMISSIONS = {
 
 # ── Role → permission matrix (least privilege; UHL-adjusted) ────────────────
 # UHL-aligned clinical responsibility boundaries:
-#  - ed_nurse: observations and requested information only.
-#  - triage_nurse: AI-supported triage review and escalation initiation.
-#  - ed_doctor: final clinical escalation authority; never routine observations.
-#  - researcher: pseudonymous case list/summary, aggregate/model-performance
-#    review, and de-identified export. No individual case-level assessment/chat
-#    unless a separate governance-approved role grants clinical content and
-#    action permissions.
+#  - triage_nurse: observations, requested information, triage and escalation initiation.
+#  - ed_doctor: consultant escalation decisions and disposition.
 #  - security_admin: system/security oversight. A synthetic demo persona can
 #    demonstrate all workspaces without granting those capabilities to ITD staff.
 #  - governance_auditor: read-only oversight — audit logs, governance evidence,
 #    review history, model performance. No clinical actions, no settings changes.
 ROLE_PERMISSIONS: Dict[str, Set[str]] = {
-    ROLE_ED_NURSE: {
-        PERM_RECORD_MTS_CHECKLIST,
-        PERM_VIEW_CASE, PERM_VIEW_CLINICAL_CONTENT, PERM_VIEW_WORKFLOW_QUEUE,
-        PERM_RECORD_VITALS, PERM_UPDATE_VITALS,
-        PERM_PROVIDE_REQUESTED_INFORMATION, PERM_ACKNOWLEDGE_OVERDUE_VITALS,
-    },
     ROLE_TRIAGE_NURSE: {
         PERM_RECORD_MTS_CHECKLIST, PERM_RECORD_MTS_REFERENCE,
         PERM_VIEW_CASE, PERM_VIEW_CLINICAL_CONTENT, PERM_VIEW_WORKFLOW_QUEUE,
+        PERM_RECORD_VITALS, PERM_UPDATE_VITALS, PERM_PROVIDE_REQUESTED_INFORMATION,
+        PERM_ACKNOWLEDGE_OVERDUE_VITALS,
         PERM_RUN_TRIAGE_ASSESSMENT, PERM_REVIEW_AI_PREDICTION,
         PERM_ACCEPT_ACUITY, PERM_OVERRIDE_ACUITY, PERM_REQUEST_INFORMATION,
         PERM_ESCALATE_CASE,
@@ -107,9 +98,6 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         PERM_RESOLVE_ESCALATION, PERM_CLOSE_CASE, PERM_VIEW_MODEL_PERFORMANCE,
         PERM_EXPLAIN_CASE_ACUITY,
     },
-    ROLE_RESEARCHER: {
-        PERM_VIEW_CASE, PERM_VIEW_MODEL_PERFORMANCE, PERM_EXPORT_DEIDENTIFIED,
-    },
     ROLE_SECURITY_ADMIN: {PERM_VIEW_SECURITY_STATUS, PERM_VIEW_AUDIT_LOG, PERM_ASK_CHATBOT},
     ROLE_GOVERNANCE_AUDITOR: {
         PERM_VIEW_AUDIT_LOG, PERM_VIEW_WORKFLOW_QUEUE,
@@ -121,7 +109,7 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
 ROLE_DISPLAY_NAMES: Dict[str, str] = {
     ROLE_ED_NURSE: "ED Nurse",
     ROLE_TRIAGE_NURSE: "Triage Nurse",
-    ROLE_ED_DOCTOR: "ED Doctor",
+    ROLE_ED_DOCTOR: "ED Consultant",
     ROLE_RESEARCHER: "Researcher",
     ROLE_SECURITY_ADMIN: "ITD",
     ROLE_GOVERNANCE_AUDITOR: "Governance Auditor",
@@ -156,11 +144,6 @@ ALL_TABS = {
 }
 
 ROLE_VISIBLE_TABS: Dict[str, Set[str]] = {
-    ROLE_ED_NURSE: {
-        TAB_TRIAGE_REVIEW,
-        TAB_REVIEW_QUEUE,
-        TAB_MAINTAINABILITY,
-    },
     ROLE_TRIAGE_NURSE: {
         TAB_TRIAGE_REVIEW,
         TAB_REVIEW_QUEUE,
@@ -174,11 +157,6 @@ ROLE_VISIBLE_TABS: Dict[str, Set[str]] = {
         # The role already holds read-only model-performance permission from
         # the original working application. Keep the backend/UI contract
         # aligned so supporting model evidence is actually reachable.
-        TAB_MODEL_PERFORMANCE,
-        TAB_MAINTAINABILITY,
-    },
-    ROLE_RESEARCHER: {
-        TAB_EXPLAINABILITY,
         TAB_MODEL_PERFORMANCE,
         TAB_MAINTAINABILITY,
     },

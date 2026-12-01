@@ -22,7 +22,7 @@ def current_checklist(state):
 
 class MTSObservation(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    state: Literal["not_assessed", "unavailable", "source_recorded", "recorded", "assessed", "not_applicable"]
+    state: Literal["not_assessed", "unavailable", "repeat_pending", "source_recorded", "recorded", "assessed", "not_applicable"]
     value: StrictBool | StrictFloat | None = None
     note: str = Field(default="", max_length=500)
 
@@ -30,8 +30,8 @@ class MTSObservation(BaseModel):
     def observation_state(self):
         if self.state in ("assessed", "source_recorded", "recorded") and self.value is None:
             raise ValueError("An assessed/recorded observation requires its value")
-        if self.state in ("not_assessed", "unavailable", "not_applicable") and self.value is not None:
-            raise ValueError("Unassessed, unavailable and inapplicable observations cannot carry a value")
+        if self.state in ("not_assessed", "unavailable", "repeat_pending", "not_applicable") and self.value is not None:
+            raise ValueError("Observations awaiting input or marked inapplicable cannot carry a value")
         if self.state == "not_applicable" and not self.note.strip():
             raise ValueError("Not applicable requires an explicit clinical reason")
         return self
@@ -69,7 +69,7 @@ class MTSChecklist(BaseModel):
             if key in findings:
                 if findings[key].get("applicability") == "paediatric" and observation.value is True:
                     raise ValueError("Paediatric findings are outside the declared age-16-and-over scope")
-                if findings[key]["kind"] == "measurement_predicate" and observation.state not in ("not_assessed", "unavailable"):
+                if findings[key]["kind"] == "measurement_predicate" and observation.state not in ("not_assessed", "unavailable", "repeat_pending"):
                     raise ValueError("This discriminator requires the assessed measurement and context; it cannot be asserted or excluded by checkbox")
                 if observation.state in ("source_recorded", "recorded"):
                     raise ValueError("Source vital data cannot assert clinical findings")

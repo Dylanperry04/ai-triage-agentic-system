@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useImperativeHandle, useMemo, useRef } from "react";
-import { CheckCircle2, ArrowUpRight, Ambulance, Footprints, Activity, Sparkles, UploadCloud, FileText, Trash2, Undo2 } from "lucide-react";
+import { CheckCircle2, ArrowUpRight, Ambulance, Footprints, Sparkles, UploadCloud, FileText, Trash2, Undo2 } from "lucide-react";
 import { T, MTS, catOf, priorityFromCategory, toC, patientLabel, encounterLabel, patientWithEncounter, acuityLabel } from "../theme.js";
 import { Card, Btn, Eyebrow, ConfBar, Modal, Pill, Spinner, EmptyState, ErrorNote } from "../atoms.jsx";
 import { api, decisions } from "../api.js";
 import DiscriminatorEvidence from "../DiscriminatorEvidence.jsx";
 import MTSChecklist from "../MTSChecklist.jsx";
+import PendingDiscriminators, { mtsStatusLabel } from "../MTSChecklistStatus.jsx";
 
 const QUEUE_STATES = new Set(["new_unreviewed", "request_more_info"]);
 const DECIDED_REVIEW = new Set(["accepted_as_presented", "overridden", "uncertain"]);
@@ -29,9 +30,12 @@ export const isObservationRow = (c) => {
    recorded (information_response_received_at) has it actually been supplied. */
 const infoState = (c) => {
   const ws = c.workflow_state || {};
-  if (String(ws.case_status || "").toLowerCase() !== "request_more_info") return null;
+  if (!ws.request_timestamp && String(ws.case_status || "").toLowerCase() !== "request_more_info") return null;
   return ws.information_response_received_at ? "reassessed" : "requested";
 };
+const hasActiveEscalation = c => ["requested", "pending", "confirmed"].includes(
+  String(c?.workflow_state?.escalation_status || c?.workflow_state?.escalation_state || "").toLowerCase()
+) || c?.workflow_state?.case_status === "escalation_requested";
 
 function QueueCard({ c, selected, onClick, prio }) {
   const cat = catOf(prio);
@@ -83,8 +87,16 @@ export function CaseDetail({ c, presentation, canReviewAi = true, permissions, o
         </div>
       </div>
       {c.is_curated_demo && <details style={{ marginTop: 6, fontSize: 12, color: T.slate }}><summary>Data provenance</summary>{c.demo_data_notice}</details>}
+      {info === "requested" && (ws.requested_fields?.length > 0 || ws.information_request_note) && <div style={{ marginTop: 10, fontSize: 13 }}>
+        <b>Requested information</b>
+        {ws.requested_fields?.length > 0 && <div>{ws.requested_fields.join(" · ")}</div>}
+        {ws.information_request_note && <div style={{ whiteSpace: "pre-wrap" }}>{ws.information_request_note}</div>}
+      </div>}
       <MTSChecklist key={c.case_uid} c={c} permissions={permissions} onSaved={onChecklistSaved} assessment={assessment} onStateChange={onChecklistStateChange} onGeneralObservations={onGeneralObservations} checklistActions={checklistActions} />
-      {!permissions?.includes("can_record_mts_checklist") && permissions?.includes("can_update_vitals") && <ObservationActions c={c} onRecord={onGeneralObservations} />}
+      {ws.supporting_information?.note && <details style={{ marginTop: 10, fontSize: 13 }}>
+        <summary>Latest test results or supporting information</summary>
+        <p style={{ whiteSpace: "pre-wrap" }}>{ws.supporting_information.note}</p>
+      </details>}
       {ws.latest_triage_updates_at && (
         <div style={{ fontSize: 12, color: T.green900, background: T.green50, border: "1px solid #CBEADF", borderRadius: 9, padding: "8px 11px", marginTop: 10 }}>
           Observations updated {String(ws.latest_triage_updates_at).replace("T", " ").slice(0, 16)} UTC{ws.information_response_by_role ? ` by ${String(ws.information_response_by_role).replace(/_/g, " ")}` : ""} — the values above reflect the latest recorded observations.{canReviewAi ? " Check the model estimate against these observations before recording a decision." : ""}
@@ -135,7 +147,7 @@ export function AdvisoryPanel({ c, assessment, loading, loadingLabel, error, onA
   const pathway = assessment.discriminator_evidence?.pathway;
   const mtsRaised = pathway?.kind === "structured_mts" ? pathway.affects_displayed_acuity : trace?.escalation_applied;
   const beforeMts = pathway?.kind === "structured_mts" ? pathway.advisory_before : trace?.advisory_before_mts;
-  const unresolved = trace?.unresolved_earlier_discriminators || trace?.unresolved_discriminators;
+  const checklistSummary = assessment.mts_checklist_summary;
   return (
     <div className="fade-up" key={c.case_uid}>
       <Card style={{ overflow: "hidden" }}>
@@ -150,10 +162,11 @@ export function AdvisoryPanel({ c, assessment, loading, loadingLabel, error, onA
             </div>
           </div>
           <div role="status" style={{ fontSize: 12.5, marginTop: 10 }}>
-            <b>{trace?.selected_flowchart?.label || "MTS flowchart not confirmed"}</b><br />
-            {trace?.assessment_complete ? "MTS category assessed" : "MTS assessment incomplete"}
-            {trace?.conflicting_observations?.length > 0 && " · conflicting observations"}
-            {unresolved?.length > 0 && ` · ${unresolved.length} earlier findings unresolved`}
+            {(trace?.selected_flowchart?.label || checklistSummary?.flowchart_label) && <div>
+              <b>{trace?.selected_flowchart?.label || checklistSummary.flowchart_label}</b>{checklistSummary?.confirm_flowchart && " · confirmation pending"}
+            </div>}
+            {checklistSummary ? mtsStatusLabel(checklistSummary) : trace?.assessment_complete ? "MTS checklist complete" : "MTS checklist pending input"}
+            {checklistSummary?.pending_discriminators?.length > 0 && ` · ${checklistSummary.pending_discriminators.length} outstanding`}
             {trace?.determining_discriminator && <div>Determining finding: {findingLabel(trace, trace.determining_discriminator)}</div>}
             {!trace?.assessment_complete && trace?.earliest_known_match && <div>Earliest known match: {findingLabel(trace, trace.earliest_known_match)}</div>}
             {checklistDirty && <b style={{ display: "block", color: T.red }}>Unsaved checklist changes. Save and reassess before accepting.</b>}
@@ -279,7 +292,7 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
     const from = result.previous_acuity, to = result.new_acuity;
     const fc = catOf(from), tc = catOf(to);
     const advisoryDeteriorated = result.advisory_deteriorated ?? result.change === "escalation";
-    const reassessmentTarget = result.review_target_role === "ed_doctor" ? "ED Doctor" : "Triage Nurse";
+    const reassessmentTarget = result.review_target_role === "ed_doctor" ? "ED Consultant" : "Triage Nurse";
     const comparisonAvailable = result.ai_advisory_visible !== false && (from != null || to != null);
     return (
       <Modal title={`Reassessment recorded — ${patientWithEncounter(c)}`} onClose={() => onDone(result)} width={620}>
@@ -316,7 +329,9 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
     <Modal title={`Record observations — ${patientWithEncounter(c)}`} onClose={onClose} width={920} maxHeight="94vh">
       {requestNote && (
         <div style={{ fontSize: 12.5, color: "#8A4B00", background: T.yellow50, border: "1px solid #EEDD9A", borderRadius: 8, padding: "8px 11px", marginBottom: 12, lineHeight: 1.45 }}>
-          Further information was requested for this case{ws.updated_at_utc ? ` (${String(ws.updated_at_utc).replace("T", " ").slice(0, 16)} UTC)` : ""}. Enter what has come back — the case is reassessed against the updated picture.
+          <b>Requested information</b>
+          {ws.requested_fields?.length > 0 && <div>{ws.requested_fields.join(" · ")}</div>}
+          {ws.information_request_note && <div style={{ whiteSpace: "pre-wrap" }}>{ws.information_request_note}</div>}
         </div>
       )}
       {allowVitals ? <Eyebrow style={{ marginBottom: 8 }}>Updated vital signs (leave blank if unchanged)</Eyebrow> : <p style={{ fontSize: 12 }}>Record measurements in the flowchart checklist. This form updates the complaint or supporting information.</p>}
@@ -332,8 +347,8 @@ export function ReassessModal({ c, onClose, onDone, toast, allowVitals = true })
       {problems.length > 0 && <div style={{ fontSize: 12, color: T.red, marginBottom: 8 }}>{problems.map((p) => `${p.label} must be ${p.min}–${p.max} ${p.unit}`).join(" · ")}</div>}
       <Eyebrow style={{ margin: "8px 0" }}>Updated complaint (optional)</Eyebrow>
       <input aria-label="Updated complaint" value={complaint} maxLength={240} onChange={(e) => setComplaint(e.target.value)} placeholder="Only if the presenting complaint has changed" style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: "9px 11px", borderRadius: 9, border: `1px solid ${T.border}`, marginBottom: 10 }} />
-      <Eyebrow style={{ marginBottom: 8 }}>Clinical context / requested information (optional)</Eyebrow>
-      <textarea aria-label="Clinical context or requested information" value={context} maxLength={1000} onChange={(e) => setContext(e.target.value)} rows={2} placeholder="e.g. Collateral history from family; ECG shows sinus tachycardia." style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: 10, borderRadius: 9, border: `1px solid ${T.border}`, resize: "vertical", marginBottom: 10 }} />
+      <Eyebrow style={{ marginBottom: 8 }}>Test results or supporting information (optional)</Eyebrow>
+      <textarea aria-label="Test results or supporting information" value={context} maxLength={1000} onChange={(e) => setContext(e.target.value)} rows={2} placeholder="Record the result, units and time, or any other requested information" style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: 10, borderRadius: 9, border: `1px solid ${T.border}`, resize: "vertical", marginBottom: 10 }} />
       <Eyebrow style={{ marginBottom: 8 }}>Supporting MRI / X-ray / document</Eyebrow>
       <div style={{ border: `1px dashed ${T.border}`, borderRadius: 10, padding: 12, marginBottom: 12, background: "#FAFBFB" }}>
         <input ref={supportingInput} id={`supporting-upload-${c.case_uid}`} type="file" multiple accept="image/*,.dcm,.dicom,application/dicom,application/pdf" onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} style={{ display: "none" }} />
@@ -452,30 +467,15 @@ export function MultiAgentExplanation({ caseUid, assessmentKey, awaitingAssessme
       {passed && <>
         <p style={{ fontSize: 12, color: T.slate }}>{explanationSource}</p>
         <p style={{ margin: 0, fontSize: 13, color: T.ink, lineHeight: 1.6, background: T.green50, border: "1px solid #CBEADF", borderRadius: 9, padding: "11px 13px" }}>{result.final_explanation}</p>
+        <PendingDiscriminators summary={result.mts_checklist_summary} />
         <Btn kind="ghost" style={{ width: "100%", marginTop: 10, fontSize: 12 }} onClick={run}>Run again</Btn>
       </>}
 
       {result && result.status === "SAFETY_FAIL" && (
         <div style={{ fontSize: 12.5, color: T.red, background: T.red50, border: "1px solid #EFC5D1", borderRadius: 8, padding: "9px 11px", lineHeight: 1.5 }}>
-          The generated explanation did not pass the safety filter and was withheld. Rely on the deterministic evidence above; clinician review is required.
+          The generated explanation was withheld by the safety filter. The recorded decision evidence is available above.
         </div>
       )}
-    </Card>
-  );
-}
-
-function ObservationActions({ c, onRecord }) {
-  if (!c) return null;
-  const requested = infoState(c) === "requested";
-  return (
-    <Card style={{ padding: 16 }}>
-      <Eyebrow>ED nursing observations</Eyebrow>
-      <div style={{ fontSize: 13, color: T.slate, lineHeight: 1.55, marginTop: 8 }}>
-        {requested ? "The clinical team has requested more information for this case." : "Record or repeat the patient's observations. The triage decision remains with the Triage Nurse."}
-      </div>
-      <Btn kind="dark" style={{ width: "100%", marginTop: 12 }} onClick={onRecord}>
-        <Activity size={14} style={{ verticalAlign: -2, marginRight: 6 }} />{requested ? "Provide requested information" : "Record / update vitals"}
-      </Btn>
     </Card>
   );
 }
@@ -511,7 +511,6 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   const canRequestInfo = permissionSet.has("can_request_information");
   const canEscalate = permissionSet.has("can_escalate_case");
   const canUpdateVitals = permissionSet.has("can_update_vitals") || permissionSet.has("can_record_vitals") || permissionSet.has("can_provide_requested_information");
-  const isObservationOnlyView = canUpdateVitals && !canRunAssessment;
   const requestNavigation = (navigate, discardLabel = "Discard and leave", sameViewCaseUid = null) => {
     if ((checklistState.dirty || checklistState.busy) && (!sameViewCaseUid || sameViewCaseUid !== selectedUid)) {
       setPendingNavigation({ navigate, discardLabel });
@@ -540,7 +539,8 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   };
 
   const queue = useMemo(() => {
-    const rows = (cases || []).filter(isObservationOnlyView ? isObservationRow : isQueueRow);
+    const rows = (cases || []).filter(c => isObservationRow(c) && (isQueueRow(c)
+      || (canUpdateVitals && (searchActive || c.workflow_state?.overdue_vitals_alert_active || infoState(c) === "requested"))));
     const arrivedAt = (c) => String(c.queue_metadata?.intime || c.queue_metadata?.arrival_time || c.queue_metadata?.arrival_time_utc || "");
     const arrivedMs = (c) => {
       const raw = arrivedAt(c);
@@ -552,12 +552,14 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
     return rows.map((c, i) => ({ c, i }))
       .sort((a, b) => (arrivedMs(a.c) - arrivedMs(b.c)) || a.i - b.i)
       .map((row) => row.c);
-  }, [cases, isObservationOnlyView]);
+  }, [cases, canUpdateVitals, searchActive]);
   const visible = queue.slice(0, visibleCount);
   // Queue searches, remote workflow updates and refresh errors can hide a row.
   // Keep its editor mounted until the draft is saved or deliberately discarded.
   const sel = queue.find(c => c.case_uid === selectedUid)
+    || (canUpdateVitals && (cases || []).find(c => c.case_uid === selectedUid && isObservationRow(c)))
     || ((checklistState.dirty || checklistState.busy) && detail?.case_uid === selectedUid ? detail : null);
+  const canDecideSelected = sel && isObservationRow(sel) && isQueueRow(sel) && !hasActiveEscalation(sel);
 
   useEffect(() => { setVisibleCount(30); }, [searchActive, query]);
 
@@ -668,10 +670,10 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   };
 
   return (
-    <div className={`triage-workspace${isObservationOnlyView ? " observations-workspace" : ""}`} style={{ display: "flex", gap: 16, height: "100%", minHeight: 0 }}>
+    <div className="triage-workspace" style={{ display: "flex", gap: 16, height: "100%", minHeight: 0 }}>
       <div className="triage-queue" style={{ width: 252, flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "2px 2px 10px" }}>
-          <div style={{ fontSize: 17, fontWeight: 800 }}>{searchActive ? "Search results" : isObservationOnlyView ? "Observations queue" : "Unreviewed queue"}</div>
+          <div style={{ fontSize: 17, fontWeight: 800 }}>{searchActive ? "Search results" : "Triage worklist"}</div>
           {searchBusy && <span style={{ fontFamily: T.mono, fontSize: 12, color: T.slate }}>searching…</span>}
         </div>
         <div style={{ overflowY: "auto", paddingRight: 4, flex: 1 }}>
@@ -687,13 +689,13 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
           {!casesError && !casesLoading && queue.length === 0 && !searchBusy && <EmptyState>{searchActive ? "No patients match that search." : "Queue clear. New arrivals appear here automatically."}</EmptyState>}
         </div>
       </div>
-      {!isObservationOnlyView && canRunAssessment && sel && <a className="triage-mobile-recommendation" href="#triage-recommendation">
+      {canRunAssessment && sel && <a className="triage-mobile-recommendation" href="#triage-recommendation">
         <span>{priorityFromCategory(sysPred) ? `${acuityLabel(sysPred)} · ${catOf(priorityFromCategory(sysPred)).name}` : selectedAssessLoading ? "Assessment loading" : "Assessment pending"}</span>
         <span>{checklistState.dirty ? "Unsaved checklist" : "View recommendation"}</span>
       </a>}
       <Card className="triage-detail" style={{ flex: 1, minWidth: 0, padding: 20, overflowY: "auto" }}>
-        <CaseDetail c={detail?.case_uid === sel?.case_uid ? detail : null} presentation={presentation} canReviewAi={!isObservationOnlyView}
-          permissions={permissions} assessment={a} checklistActions={checklistActions} onChecklistStateChange={setChecklistState} onGeneralObservations={() => setModal("reassess")} onChecklistSaved={(uid, result, reassess) => {
+        <CaseDetail c={detail?.case_uid === sel?.case_uid ? detail : null} presentation={presentation} canReviewAi={canRunAssessment}
+          permissions={permissions} assessment={a} checklistActions={checklistActions} onChecklistStateChange={setChecklistState} onGeneralObservations={canUpdateVitals ? () => setModal("reassess") : undefined} onChecklistSaved={(uid, result, reassess) => {
             if (selectedUidRef.current !== uid) return;
             observedRevisions.current[uid] = result.checklist.expected_observations_at;
             setAssessments(m => ({ ...m, [uid]: null }));
@@ -701,9 +703,9 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
             if (canRunAssessment && reassess) requestAssessment(uid, true);
           }} />
       </Card>
-      {!isObservationOnlyView && <div id="triage-recommendation" className="triage-advisory" tabIndex={-1} style={{ width: 330, flexShrink: 0, overflowY: "auto", paddingRight: 2 }}>
+      {canRunAssessment && <div id="triage-recommendation" className="triage-advisory" tabIndex={-1} style={{ width: 330, flexShrink: 0, overflowY: "auto", paddingRight: 2 }}>
         {canRunAssessment && <AdvisoryPanel c={sel} assessment={a} loading={selectedAssessLoading} error={selectedAssessError}
-          checklistDirty={checklistState.dirty} canRunAssessment={canRunAssessment} canAccept={canAccept} canOverride={canOverride} canEscalate={canEscalate} canRequestInfo={canRequestInfo} workflowRunId={workflowRunId}
+          checklistDirty={checklistState.dirty} canRunAssessment={canRunAssessment} canAccept={canDecideSelected && canAccept} canOverride={canDecideSelected && canOverride} canEscalate={canDecideSelected && canEscalate} canRequestInfo={canDecideSelected && canRequestInfo} workflowRunId={workflowRunId}
           onAccept={() => !a?.mts_assessment?.assessment_complete ? (setReason(""), setModal("assessment_exception")) : doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred }), `${acuityLabel(priorityFromCategory(sysPred), "Acuity —")} logged`, `${patientWithEncounter(sel)} moved to the review queue.`, priorityFromCategory(sysPred))}
           onOverride={() => { setOvCat(priorityFromCategory(sysPred) || 3); setModal("override"); }}
           onEscalate={() => setModal("escalate")}
@@ -723,8 +725,8 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
         </div>
       </Modal>}
       {modal === "assessment_exception" && sel && (
-        <Modal title="Deliberate incomplete-assessment exception" onClose={() => setModal(null)}>
-          <p>The checklist is incomplete, conflicting or outside the supported charts. This records acceptance of the hybrid advisory with an explicit exception; it does not mark MTS complete.</p>
+        <Modal title="Accept while MTS input is pending" onClose={() => setModal(null)}>
+          <p>This logs acceptance of the advisory and records why you proceeded while the MTS checklist was pending.</p>
           <label>Reason for accepting before MTS completion<textarea aria-label="Assessment exception reason" value={reason} maxLength={1000} rows={3} onChange={e => setReason(e.target.value)} style={{ width: "100%", boxSizing: "border-box" }} /></label>
           <Btn disabled={reason.trim().length < 5 || checklistState.dirty || !workflowRunId} onClick={() => doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred, exceptionReason: reason.trim() }), "Assessment exception recorded", patientWithEncounter(sel), priorityFromCategory(sysPred))}>Record exception and accept advisory</Btn>
         </Modal>
@@ -747,13 +749,13 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
         </Modal>
       )}
       {modal === "escalate" && sel && (
-        <Modal title={`Escalate ${patientWithEncounter(sel)} to the ED Doctor`} onClose={() => setModal(null)}>
-          <div style={{ fontSize: 13, color: T.slate, background: "#F5F7F7", border: `1px solid ${T.borderSoft}`, borderRadius: 8, padding: "9px 11px", marginBottom: 14 }}>The ED Doctor is the final clinical escalation authority and will receive this case.</div>
+        <Modal title={`Escalate ${patientWithEncounter(sel)} to the ED Consultant`} onClose={() => setModal(null)}>
+          <div style={{ fontSize: 13, color: T.slate, background: "#F5F7F7", border: `1px solid ${T.borderSoft}`, borderRadius: 8, padding: "9px 11px", marginBottom: 14 }}>The ED Consultant will receive the escalation for a final decision.</div>
           <Eyebrow style={{ marginBottom: 8 }}>Reason for escalation</Eyebrow>
           <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} placeholder="e.g. Possible ACS — requesting senior review before the acuity is finalised." style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: 11, borderRadius: 9, border: `1px solid ${T.border}`, resize: "vertical", marginBottom: 16 }} />
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
             <Btn kind="quiet" onClick={() => setModal(null)}>Cancel</Btn>
-            <Btn disabled={!reason.trim() || !workflowRunId} onClick={() => doDecision(() => decisions.escalate(sel.case_uid, { workflowRunId, systemPrediction: sysPred, reason: reason.trim() }), "Escalation sent", `${patientWithEncounter(sel)} is awaiting ED Doctor review — the doctor has been notified.`)}>Send escalation</Btn>
+            <Btn disabled={!reason.trim() || !workflowRunId} onClick={() => doDecision(() => decisions.escalate(sel.case_uid, { workflowRunId, systemPrediction: sysPred, reason: reason.trim() }), "Escalation sent", `${patientWithEncounter(sel)} is awaiting ED Consultant review.`)}>Send escalation</Btn>
           </div>
         </Modal>
       )}
@@ -761,7 +763,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
         <Modal title={`Request more information — ${patientWithEncounter(sel)}`} onClose={() => setModal(null)}>
           <Eyebrow style={{ marginBottom: 8 }}>What is missing before a decision can be made?</Eyebrow>
           <div style={{ display: "flex", flexDirection: "column", gap: 7, marginBottom: 14 }}>
-            {["Repeat vital signs", "Pain reassessment after analgesia", "Collateral history", "ECG", "Blood glucose"].map((f) => (
+            {["Repeat vital signs", "Pain reassessment after analgesia", "Collateral history", "ECG", "Blood glucose", "Blood test results"].map((f) => (
               <label key={f} style={{ display: "flex", gap: 9, alignItems: "center", fontSize: 13.5, cursor: "pointer" }}>
                 <input type="checkbox" checked={infoFields.includes(f)} onChange={(e) => setInfoFields((xs) => e.target.checked ? [...xs, f] : xs.filter((x) => x !== f))} /> {f}
               </label>
@@ -770,7 +772,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
           <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="Optional note for the record…" style={{ width: "100%", boxSizing: "border-box", fontFamily: T.font, fontSize: 13.5, padding: 11, borderRadius: 9, border: `1px solid ${T.border}`, resize: "vertical", marginBottom: 16 }} />
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
             <Btn kind="quiet" onClick={() => setModal(null)}>Cancel</Btn>
-            <Btn disabled={!workflowRunId || (!infoFields.length && !reason.trim())} onClick={() => doDecision(() => decisions.requestInfo(sel.case_uid, { workflowRunId, fields: infoFields, comment: reason.trim() }), "Information requested", `${patientWithEncounter(sel)} is parked pending the requested details — the ED Nurse has been notified.`)}>Log request</Btn>
+            <Btn disabled={!workflowRunId || (!infoFields.length && !reason.trim())} onClick={() => doDecision(() => decisions.requestInfo(sel.case_uid, { workflowRunId, fields: infoFields, comment: reason.trim() }), "Information requested", `${patientWithEncounter(sel)} is pending the requested details in the Triage Nurse worklist.`)}>Log request</Btn>
           </div>
         </Modal>
       )}

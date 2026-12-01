@@ -89,7 +89,9 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   if (!data || !form) return <div style={{ marginTop: 18 }}><Spinner /> Loading flowchart checklist…</div>;
   const editForm = update => { setDirty(true); setSaved(false); setForm(update); };
   const setObservation = (key, value) => { editForm(f => ({ ...f, observations: { ...f.observations, [key]: value },
-    reassessed_measurements: value.state === "assessed" && key in data.catalog.measurements ? [...new Set([...(f.reassessed_measurements || []), key])] : f.reassessed_measurements || [] })); };
+    reassessed_measurements: value.state === "assessed" && key in data.catalog.measurements
+      ? [...new Set([...(f.reassessed_measurements || []), key])]
+      : (f.reassessed_measurements || []).filter(field => field !== key) })); };
   const applyChartChange = id => {
     const allowed = new Set([...(charts[id]?.measurement_fields || []), ...(charts[id]?.rules || []).map(r => r.id)]);
     setSaved(false);
@@ -106,9 +108,9 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   const contextMeasurements = (chart?.measurement_fields || []).filter(key => !modelFields.includes(key));
   const renderMeasurement = key => {
     const definition = data.catalog.measurements[key], o = form.observations[key] || unknown();
-    return <tr key={key} style={{ borderTop: `1px solid ${T.borderSoft}` }}><td>{definition.label}</td>
+    return <tr key={key} style={{ borderTop: `1px solid ${T.borderSoft}` }}><td>{key === "on_supplemental_oxygen" ? "Is the patient receiving supplemental oxygen?" : definition.label}</td>
       <td><select aria-label={`${definition.label} status`} value={o.state} disabled={!canEdit || busy} style={control} onChange={e => setObservation(key, { ...o, state: e.target.value, value: ["assessed", "source_recorded", "recorded"].includes(e.target.value) ? o.value : null })}>
-        <option value="not_assessed">Not assessed</option>{definition.kind !== "boolean" && <option value={data.observation_provenance?.[key] ? "recorded" : "source_recorded"}>{data.observation_provenance?.[key] ? "Previously recorded" : "Original source"}</option>}<option value="assessed">Assessed</option><option value="unavailable">Unavailable</option>
+        <option value="not_assessed">Not assessed</option>{definition.kind !== "boolean" && <option value={data.observation_provenance?.[key] ? "recorded" : "source_recorded"}>{data.observation_provenance?.[key] ? "Previously recorded" : "Original source"}</option>}<option value="assessed">Assessed</option><option value="repeat_pending">Repeat check pending</option><option value="unavailable">Unavailable</option>
       </select></td>
       <td>{definition.kind === "boolean" ? <select aria-label={`${definition.label} value`} value={o.value == null ? "" : String(o.value)} disabled={!canEdit || busy || o.state !== "assessed"} style={control} onChange={e => setObservation(key, { ...o, value: e.target.value === "" ? null : e.target.value === "true" })}><option value="">Not specified</option><option value="false">No (room air)</option><option value="true">Yes (oxygen therapy)</option></select> : <input aria-label={`${definition.label} measurement`} type="number" step="any" min={definition.min} max={definition.max} value={o.state === "assessed" ? o.value ?? "" : o.value == null ? "" : Number(o.value.toFixed(2))} disabled={!canEdit || busy || o.state !== "assessed"} style={{ ...control, width: 95, color: vitalState(key === "temperature" ? "tempC" : key, o.value) === "crit" ? T.red : T.ink }} onChange={e => setObservation(key, { ...o, value: e.target.value === "" ? null : Number(e.target.value) })} />} {definition.unit}
         {definition.kind !== "boolean" && o.state === "assessed" && <label style={{ display: "block", fontSize: 11.5 }}><input type="checkbox" aria-label={`Repeat ${definition.label}`} disabled={!canEdit || busy} checked={(form.reassessed_measurements || []).includes(key)} onChange={e => editForm(f => ({ ...f, reassessed_measurements: e.target.checked ? [...new Set([...(f.reassessed_measurements || []), key])] : (f.reassessed_measurements || []).filter(k => k !== key) }))} /> Repeat reading</label>}
@@ -130,7 +132,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     </select></label>
     {form.flowchart_id !== data.proposal.flowchart_id && <div style={{ color: T.slate, fontSize: 12, margin: "5px 0" }}>Proposed: {charts[data.proposal.flowchart_id]?.name || "No supported mapping"}</div>}
     {!chart && <>
-      <p style={{ fontSize: 12.5 }}>No supported chart selected. Use clinician review and general observations for presentations outside the available charts.</p>
+      <p style={{ fontSize: 12.5 }}>Select a flowchart or record general observations for this presentation.</p>
       {onGeneralObservations && canEdit && <Btn kind="quiet" onClick={onGeneralObservations}>Record general observations</Btn>}
       <table className="mts-observation-table" style={{ width: "100%", fontSize: 12.5 }}><thead><tr><th align="left">Observation</th><th align="left">Status</th><th align="left">Measurement</th></tr></thead>
         <tbody>{["heartrate", "sbp", "dbp", "o2sat", "resprate", "temperature", "pain"].map(key => { const d = data.catalog.measurements[key], o = form.observations[key]; return <tr key={key}><td>{d.label}</td><td>{o?.state?.replaceAll("_", " ") || "Not assessed"}</td><td>{o?.value != null ? Number(o.value.toFixed(2)) : "Unavailable"} {d.unit}</td></tr>; })}</tbody>
@@ -144,7 +146,8 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
       {error && <Btn kind="quiet" onClick={() => setConfirmation({ kind: "reload" })}>Reload saved observations</Btn>}
       {dirty && <span role="status" style={{ fontSize: 12, color: T.red }}>Unsaved checklist</span>}
       {canEdit && <Btn onClick={() => save()} disabled={!canSave || busy}>{busy ? "Saving observations…" : permissions.includes("can_run_triage_assessment") ? "Save and reassess" : "Save checklist observations"}</Btn>}
-      {saved && <div role="status">{saved.status === "unchanged" ? "No observation changes." : saved.assessment_required ? "Observations saved · reassessment required" : "Observations saved"}</div>}
+      {onGeneralObservations && canEdit && <Btn kind="quiet" disabled={dirty || busy} onClick={onGeneralObservations}>Record test results or supporting information</Btn>}
+      {saved && <div role="status">{saved.status === "unchanged" ? "No observation changes." : saved.assessment_required && !assessment?.workflow_run_id ? "Observations saved · reassessment pending" : "Observations saved"}</div>}
       </div>
       <h4 style={{ margin: "10px 0 4px" }}>Clinical discriminators</h4>
       <div aria-live="polite">{positiveCount > 0 && <div className="mts-checklist-progress"><b>{positiveCount} marked present{dirty ? " · draft" : ""}</b></div>}</div>
@@ -155,7 +158,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
         const unresolved = manual.filter(rule => !findingResolved(form.observations[rule.id])).length;
         return <details key={`${form.flowchart_id}:${priority}`} open={priority === 1} style={{ padding: "8px 0", borderTop: `1px solid ${T.borderSoft}` }}>
           <summary style={{ cursor: "pointer", fontWeight: 700 }}>{priorities[priority]} findings
-            {manual.length > 0 && <span style={{ color: unresolved && priority === 1 ? "#8A4B00" : T.slate, fontSize: 12 }}> · {unresolved} bedside unresolved</span>}
+            {unresolved > 0 && <span style={{ color: priority === 1 ? "#8A4B00" : T.slate, fontSize: 12 }}> · {unresolved} bedside inputs pending</span>}
           </summary>
           {rules.map(rule => { const o = form.observations[rule.id] || unknown(); return <div key={rule.id} style={{ padding: "6px 0" }}>
             {rule.kind === "measurement_predicate" ? <div>{rule.label} <span style={{ color: T.slate }}>· calculated from assessed measurements and required context</span></div> : <>
@@ -164,11 +167,11 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
                 const value = e.target.value;
                 setObservation(rule.id, { state: ["present", "absent"].includes(value) ? "assessed" : value,
                   value: ["present", "absent"].includes(value) ? value === "present" : null, note: o.note || "" });
-              }}><option value="not_assessed">Not assessed</option><option value="present">Assessed: present</option><option value="absent">Assessed: absent</option><option value="unavailable">Unavailable</option><option value="not_applicable">Not applicable</option></select>
+              }}><option value="not_assessed">Not assessed</option><option value="present">Assessed: present</option><option value="absent">Assessed: absent</option><option value="repeat_pending">Repeat check pending</option><option value="unavailable">Unavailable</option><option value="not_applicable">Not applicable</option></select>
             </label>
             {o.state === "not_applicable" && <input aria-label={`${rule.label} inapplicability reason`} placeholder="Clinical reason required" value={o.note || ""} maxLength={500} disabled={!canEdit || busy} style={{ ...control, width: "100%", boxSizing: "border-box", marginTop: 4 }} onChange={e => setObservation(rule.id, { ...o, note: e.target.value })} />}
             </>}
-            {rule.assessment_help && <details style={{ fontSize: 11.5, color: T.slate }}><summary aria-label={`Definition: ${rule.label}`}>Definition</summary>{rule.assessment_help} <span>Source p. {rule.definition_source_page}; pending clinical review.</span></details>}
+            {rule.assessment_help && <details style={{ fontSize: 11.5, color: T.slate }}><summary aria-label={`Definition: ${rule.label}`}>Definition</summary>{rule.assessment_help} <span>Source p. {rule.definition_source_page}.</span></details>}
           </div>; })}
         </details>;
       })}
@@ -180,9 +183,8 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
         {modelMeasurements.length > 0 && <tbody><tr><th scope="rowgroup" colSpan={3} align="left">Common model measurements</th></tr>{modelMeasurements.map(renderMeasurement)}</tbody>}
       </table>
       <details style={{ marginTop: 10 }}><summary>Symptoms and contextual observations{form.notes ? " · recorded" : ""}</summary><label>Additional notes<textarea aria-label="MTS contextual observations" style={{ ...control, width: "100%", boxSizing: "border-box" }} rows={2} value={form.notes} disabled={!canEdit || busy} maxLength={2000} onChange={e => editForm(f => ({ ...f, notes: e.target.value }))} /></label></details>
-      {onGeneralObservations && canEdit && <Btn kind="quiet" style={{ marginTop: 8, fontSize: 12 }} disabled={dirty || busy} onClick={onGeneralObservations}>Update complaint / add supporting information</Btn>}
       <details style={{ color: T.slate, fontSize: 12, marginTop: 10 }}><summary>Source and implementation scope</summary>Emergency Triage, edition {data.catalog.source.edition}, p. {chart.source_page}. Eight charts, age 16+. Research implementation pending clinical validation. Missing information remains unassessed.</details>
     </>}
-    {assessment?.mts_assessment && <MTSTrace trace={assessment.mts_assessment} />}
+    {assessment?.mts_assessment && <MTSTrace trace={assessment.mts_assessment} checklistSummary={assessment.mts_checklist_summary} />}
   </section>;
 }

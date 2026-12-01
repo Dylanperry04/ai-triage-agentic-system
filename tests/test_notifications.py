@@ -584,7 +584,7 @@ def test_notification_api_filters_by_role_and_persists_read_state(tmp_path, monk
         reloaded = client.get("/notifications", headers=headers).json()["notifications"]
         assert reloaded[0]["read"] is True
 
-        nurse_headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["ed-nurses"], "nurse-user")}
+        nurse_headers = {"X-MS-CLIENT-PRINCIPAL": _principal(["triage-nurses"], "nurse-user")}
         monkeypatch.setattr(
             "app.api.case_routes.acknowledge_overdue_vitals_event",
             lambda case_uid, expected_reference, durable_target_role, ctx: {
@@ -625,7 +625,7 @@ def test_durable_due_notification_acknowledges_before_legacy_sweep(monkeypatch):
         resolved.case_uid, expected_reference=canonical_time_key(reference),
         durable_target_role="ed_nurse",
         ctx=AuthContext(
-            authenticated=True, user_id="nurse", roles=["ed_nurse"], source="test"
+            authenticated=True, user_id="nurse", roles=["triage_nurse"], source="test"
         ),
     )
     assert result["status"] == "acknowledged"
@@ -712,7 +712,7 @@ def test_information_request_sms_contains_exact_requested_fields(tmp_path):
     assert result["notifications_created"] == 1
 
     records = repository.list_notifications(
-        roles=["ed_nurse"],
+        roles=["triage_nurse"],
         user_id="demo-nurse",
         limit=30,
     )
@@ -723,7 +723,7 @@ def test_information_request_sms_contains_exact_requested_fields(tmp_path):
     record = repository.get_notification(matches[0]["notification_id"])
 
     expected = (
-        "ALTER: UHL Case 006767 - ED Doctor requested: "
+        "ALTER: UHL Case 006767 - ED Consultant requested: "
         "Repeat vital signs, Pain reassessment after analgesia, "
         "Collateral history, ECG, Blood glucose."
     )

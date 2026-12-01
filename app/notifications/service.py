@@ -8,6 +8,7 @@ from typing import Any
 from app.notifications.config import NotificationSettings
 from app.notifications.models import (
     NotificationRecord,
+    OBSERVATION_TARGET_ROLE,
     ScheduleRecord,
     canonical_time_key,
     parse_utc,
@@ -36,18 +37,10 @@ def _case_closed(state: dict[str, Any]) -> bool:
     }
 
 
-def _target_role(state: dict[str, Any], *, escalation: bool = False) -> str:
-    if escalation:
-        return "ed_doctor"
-    # Routine observation/recheck responsibility never follows a case's
-    # escalation assignment. It belongs to the ED Nurse alone.
-    return "ed_nurse"
-
-
 def _requesting_role_label(value: Any) -> str:
     role = str(value or "").strip()
     return {
-        "ed_doctor": "ED Doctor",
+        "ed_doctor": "ED Consultant",
         "triage_nurse": "Triage Nurse",
         "ed_nurse": "ED Nurse",
         "security_admin": "Security Admin",
@@ -176,7 +169,7 @@ def sync_workflow_state(
                     case_uid=case_uid,
                     reference_at=reference_key,
                     due_minutes=OVERDUE_VITALS_MINUTES,
-                    target_role=_target_role(state),
+                    target_role=OBSERVATION_TARGET_ROLE,
                     sms_eligible=eligible,
                     sms_ineligible_reason=ineligible_reason,
                 )
@@ -202,7 +195,7 @@ def sync_workflow_state(
                 kind="overdue_vitals",
                 case_uid=case_uid,
                 event_key=reference_key,
-                target_role=_target_role(state),
+                target_role=OBSERVATION_TARGET_ROLE,
                 created_at=str(state.get("overdue_vitals_alert_created_at") or utc_iso()),
                 case=case,
             )
@@ -271,7 +264,7 @@ def sync_workflow_state(
             kind="information_request",
             case_uid=case_uid,
             event_key=request_time,
-            target_role="ed_nurse",
+            target_role=OBSERVATION_TARGET_ROLE,
             created_at=request_time,
             case=case,
             body_override=request_body,
@@ -287,7 +280,8 @@ def sync_workflow_state(
 
     response_at = str(state.get("information_response_received_at") or "").strip()
     reassessment_pending = bool(state.get("reassessment_notification_pending"))
-    if response_at and reassessment_pending:
+    awaiting_assessment = bool(state.get("mts_checklist_requires_assessment"))
+    if response_at and reassessment_pending and not awaiting_assessment:
         target = str(state.get("reassessment_target_role") or "triage_nurse").strip()
         if target not in {"triage_nurse", "ed_doctor"}:
             target = "triage_nurse"
@@ -306,7 +300,7 @@ def sync_workflow_state(
     else:
         store.deactivate_notifications(
             case_uid, "triage_review", utc_iso(),
-            cancel_reason="reassessment_reviewed",
+            cancel_reason="awaiting_recorded_assessment" if awaiting_assessment else "reassessment_reviewed",
         )
 
     escalation_status = str(state.get("escalation_status") or "").strip().lower()
@@ -319,7 +313,7 @@ def sync_workflow_state(
             kind="escalation",
             case_uid=case_uid,
             event_key=requested_at,
-            target_role=_target_role(state, escalation=True),
+            target_role="ed_doctor",
             created_at=requested_at,
             case=case,
         )

@@ -81,7 +81,7 @@ class TestNoRawIdAcrossEndpoints:
 
     
     def test_list_cases_no_raw_ids(self):
-        for role in (["ed-nurses"], ["ed-doctors"], ["researchers"], ["triage-nurses"]):
+        for role in (["ed-doctors"], ["ed-consultants"], ["triage-nurses"]):
             r = client.get("/cases", headers=self._h(role))
             assert r.status_code == 200
             _assert_no_raw_ids(r.json(), "/cases")
@@ -112,8 +112,8 @@ class TestNoRawIdAcrossEndpoints:
 
     def test_followup_no_raw_ids(self):
         cuid = client.get("/cases",
-                          headers=self._h(["ed-nurses"])).json()["cases"][0]["case_uid"]
-        r = client.post(f"/cases/{cuid}/followups", headers=self._h(["ed-nurses"]),
+                          headers=self._h(["triage-nurses"])).json()["cases"][0]["case_uid"]
+        r = client.post(f"/cases/{cuid}/followups", headers=self._h(["triage-nurses"]),
                         json={"updated_vitals": {"heartrate": 180}})
         assert r.status_code == 200
         _assert_no_raw_ids(r.json(), "followup")

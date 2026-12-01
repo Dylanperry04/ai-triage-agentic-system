@@ -67,10 +67,8 @@ export const patientWithEncounter = (c) => {
 };
 
 export const ROLE_META = {
-  ed_nurse:           { icon: "Activity",    blurb: "Patient observations & requested information" },
-  triage_nurse:       { icon: "HeartPulse",  blurb: "Front-line triage decisions" },
+  triage_nurse:       { icon: "HeartPulse",  blurb: "Triage, observations and test results" },
   ed_doctor:          { icon: "Stethoscope", blurb: "Senior review & escalations" },
-  researcher:         { icon: "FlaskConical",blurb: "Aggregate model evidence" },
   security_admin:     { icon: "ShieldCheck", blurb: "ITD — security & governance" },
   governance_auditor: { icon: "ScrollText",  blurb: "Read-only governance audit" },
 };
@@ -78,24 +76,15 @@ export const ROLE_META = {
 /* Configured staff personas for the role-selector profile. Sent as X-Demo-User
    so audit entries are attributed to the selected staff member. */
 export const DEMO_STAFF = {
-  ed_nurse: [
-    { name: "Dara Ó Cinnéide", grade: "Staff Nurse, ED" },
-    { name: "Roisín Culhane", grade: "Staff Nurse, ED" },
-    { name: "Marcus Adeyemi", grade: "Staff Nurse, ED" },
-  ],
   triage_nurse: [
+    { name: "Jennifer Khan" },
     { name: "Sinéad Hartigan", grade: "CNM1, Emergency Dept" },
     { name: "Orlaith Keane", grade: "Triage Nurse, ED" },
     { name: "Fergal O'Mahony", grade: "Triage Nurse, ED" },
   ],
   ed_doctor: [
-    { name: "Prof. Éilis Moloney", grade: "Consultant in EM" },
-    { name: "Tomás Gleeson", grade: "Consultant in EM" },
-    { name: "Priya Raghavan", grade: "Consultant in EM" },
-  ],
-  researcher: [
-    { name: "Fionnuala Meade", grade: "Clinical Data Science" },
-    { name: "Gearóid Hassett", grade: "Health Research Institute" },
+    { name: "Fergal Cummins" },
+    { name: "Damien Ryan" },
   ],
   security_admin: [
     { name: "Aoibhinn Costelloe", grade: "ITD Cyber Security" },

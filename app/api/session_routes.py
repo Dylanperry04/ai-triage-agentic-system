@@ -19,6 +19,8 @@ from app.security.access_audit import record_access
 from app.security.identity import (
     ALL_ROLES,
     AuthContext,
+    ROLE_ED_DOCTOR,
+    ROLE_TRIAGE_NURSE,
     azure_supervisor_demo_mode,
     demo_role_switcher_allowed,
     local_credentialed_research_mode,
@@ -82,16 +84,15 @@ def auth_session(ctx: AuthContext = Depends(get_auth_context)) -> Dict[str, Any]
         **_ctx_payload(ctx),
         "all_roles": sorted(ALL_ROLES),
         "all_role_options": [
-            {"role": role, "label": authz.role_display_name(role)}
-            for role in sorted(ALL_ROLES)
+            {"role": role, "label": "ED Consultants" if role == ROLE_ED_DOCTOR else authz.role_display_name(role)}
+            for role in (ROLE_TRIAGE_NURSE, *sorted(ALL_ROLES - {ROLE_TRIAGE_NURSE}))
         ],
         "demo_role_switcher_available": demo_role_switcher_available,
         "demo_role_switcher_label": demo_role_switcher_label,
         "demo_role_switcher_reason": demo_role_switcher_reason,
         "local_role_change_instruction": (
-            "Set LOCAL_RESEARCH_ROLE to ed_nurse, triage_nurse, ed_doctor, "
-            "researcher, security_admin, or "
-            "governance_auditor, then restart FastAPI and Streamlit."
+            "Set LOCAL_RESEARCH_ROLE to triage_nurse, ed_doctor, security_admin, or "
+            "governance_auditor, then restart the backend."
             if local_research
             else ""
         ),

@@ -41,14 +41,12 @@ const CASE_2 = {
   triage: { chiefcomplaint: "ankle injury" },
 };
 const sessionFor = (role) => ({ roles: [role], permissions: role === "triage_nurse"
-  ? ["can_view_case", "can_view_workflow_queue", "can_request_information"]
+  ? ["can_view_case", "can_view_workflow_queue", "can_request_information", "can_record_mts_checklist", "can_update_vitals"]
   : role === "ed_doctor"
     ? ["can_view_case", "can_view_workflow_queue", "can_request_information", "can_review_escalation", "can_resolve_escalation", "can_close_case"]
-    : role === "ed_nurse"
-      ? ["can_view_case", "can_view_workflow_queue", "can_update_vitals"]
-      : ["can_view_case", "can_view_workflow_queue"] });
-const renderQueue = (role) => render(
-  <ReviewQueue cases={[CASE]} casesError={null} refresh={() => {}} decisionMap={{ "demo-case-0001": 3 }} toast={() => {}} session={sessionFor(role)} />
+    : ["can_view_workflow_queue"] });
+const renderQueue = (role, onRecordObservations) => render(
+  <ReviewQueue cases={[CASE]} casesError={null} refresh={() => {}} decisionMap={{ "demo-case-0001": 3 }} toast={() => {}} session={sessionFor(role)} onRecordObservations={onRecordObservations} />
 );
 
 afterEach(cleanup);
@@ -75,11 +73,19 @@ describe("ReviewQueue disposition gating mirrors backend _CASE_CLOSE_ROLES", () 
     expect(screen.getByText("Close case (admitted)")).toBeTruthy();
   });
 
-  it("ED nurse: no final clinical disposition actions render", async () => {
-    renderQueue("ed_nurse");
+  it("a read-only reviewer has no final clinical disposition actions", async () => {
+    renderQueue("governance_auditor");
     fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
     expect(screen.queryByText("Discharge patient")).toBeNull();
     expect(screen.queryByText("Request more info")).toBeNull();
+  });
+
+  it("lets the Triage Nurse open the observation checklist from a reviewed case", async () => {
+    const openObservations = vi.fn();
+    renderQueue("triage_nurse", openObservations);
+    fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Record observations or test results" }));
+    expect(openObservations).toHaveBeenCalledWith(expect.objectContaining({ case_uid: CASE.case_uid }));
   });
 
   it("keeps active escalations out of the standard review queue", async () => {

@@ -4,8 +4,6 @@ import {
   ChevronDown,
   HeartPulse,
   Stethoscope,
-  Users,
-  FlaskConical,
   ScrollText,
 } from "lucide-react";
 import { T, DEMO_STAFF, ROLE_META } from "../theme.js";
@@ -14,15 +12,13 @@ import { Card, Btn, Eyebrow, HseTile } from "../atoms.jsx";
 const ICONS = {
   HeartPulse,
   Stethoscope,
-  Users,
-  FlaskConical,
   ShieldCheck,
   ScrollText,
 };
 
 export default function SignIn({ session, onSignIn }) {
   const demo = !!session?.demo_role_switcher_available;
-  const options = session?.all_role_options || [];
+  const options = (session?.all_role_options || []).filter(({ role }) => Object.hasOwn(ROLE_META, role));
 
   const [role, setRole] = useState(
     options[0]?.role || "triage_nurse",
@@ -149,7 +145,7 @@ export default function SignIn({ session, onSignIn }) {
 
             <Btn
               onClick={() => onSignIn(null, null)}
-              disabled={!session?.authenticated}
+              disabled={!session?.authenticated || !session.roles?.length}
               style={{
                 width: "100%",
                 padding: "12px",
@@ -239,6 +235,7 @@ export default function SignIn({ session, onSignIn }) {
               }}
             >
               <select
+                aria-label="Staff member"
                 value={person.name}
                 onChange={(event) =>
                   setPerson(
@@ -290,6 +287,7 @@ export default function SignIn({ session, onSignIn }) {
 
             <p style={{ fontSize: 12.5, color: T.slate }}>Local role selection · staff identity is not verified.</p>
             <Btn
+              disabled={!options.some(option => option.role === role)}
               onClick={() =>
                 onSignIn(role, person.name)
               }

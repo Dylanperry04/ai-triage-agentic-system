@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, waitFor, cleanup, fireEvent } from "@testing-library/react";
 import { checklistResponse } from "./mts-fixtures.js";
+import roles from "./fixtures/roles.json";
 
 vi.mock("../api.js", () => ({
   api: {
@@ -80,30 +81,30 @@ describe("Triage model estimate loading", () => {
     expect(screen.queryByText(/Queue clear/i)).toBeNull();
   });
 
-  it("labels the ED Nurse list as the observations queue", () => {
-    render(<Harness permissions={["can_view_case", "can_record_vitals", "can_update_vitals", "can_provide_requested_information"]} />);
+  it("labels the combined Triage Nurse worklist", async () => {
+    render(<Harness permissions={roles.triage_nurse.permissions} />);
 
-    expect(screen.getByText("Observations queue")).toBeTruthy();
-    expect(screen.queryByText("Unreviewed queue")).toBeNull();
+    expect(screen.getByText("Triage worklist")).toBeTruthy();
+    expect(await screen.findByText("Flowchart observation checklist")).toBeTruthy();
   });
 
-  it("keeps accepted, overridden, and escalated patients actionable for ED Nurse observations", async () => {
+  it("keeps repeat observations and consultant requests in the triage worklist", async () => {
     const observationRows = [
       { ...cases[0], case_uid: "accepted", patient_display_label: "Patient Accepted", workflow_state: { case_status: "accepted", overdue_vitals_alert_active: true } },
       { ...cases[1], case_uid: "overridden", patient_display_label: "Patient Overridden", workflow_state: { case_status: "overridden" } },
-      { ...cases[2], case_uid: "escalated", patient_display_label: "Patient Escalated", workflow_state: { case_status: "escalation_requested", escalation_status: "requested" } },
+      { ...cases[2], case_uid: "escalated", patient_display_label: "Patient Escalated", workflow_state: { case_status: "escalation_requested", escalation_status: "requested", request_timestamp: "2026-11-30T09:00:00Z" } },
       { ...cases[3], case_uid: "closed", patient_display_label: "Patient Closed", workflow_state: { case_status: "case_closed" } },
     ];
-    render(<Harness caseRows={observationRows} permissions={["can_view_case", "can_record_vitals", "can_update_vitals", "can_provide_requested_information"]} />);
+    render(<Harness caseRows={observationRows} permissions={roles.triage_nurse.permissions} />);
 
     expect(screen.getByText("Patient Accepted")).toBeTruthy();
-    expect(screen.getByText("Patient Overridden")).toBeTruthy();
+    expect(screen.queryByText("Patient Overridden")).toBeNull();
     expect(screen.getByText("Patient Escalated")).toBeTruthy();
     expect(screen.queryByText("Patient Closed")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Open Patient Accepted/ }));
-    expect(await screen.findByText("Record / update vitals")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Record test results or supporting information" })).toBeTruthy();
     expect(api.previewAssessment).not.toHaveBeenCalled();
-    expect(api.ensureAssessment).not.toHaveBeenCalled();
+    expect(api.ensureAssessment).toHaveBeenCalledWith("accepted");
   });
 
   it("requests an ML estimate only for the selected patient on initial load", async () => {

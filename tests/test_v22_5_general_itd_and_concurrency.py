@@ -338,8 +338,9 @@ def test_role_catalog_answers_active_responsibilities():
     from app.api.status_routes import _system_information_answer
 
     answer = _system_information_answer("what roles exist and what can each role do?", {})
-    for label in ("ED Nurse", "Triage Nurse", "ED Doctor", "ITD", "Governance Auditor"):
+    for label in ("Triage Nurse", "ED Consultant", "ITD", "Governance Auditor"):
         assert label in answer
+    assert "ED Nurse" not in answer and "Researcher" not in answer
     assert "Retired historical role values" in answer
 
 
@@ -349,11 +350,11 @@ def test_role_permission_questions_come_from_active_matrix():
     doctor = _system_information_answer(
         "Does a doctor have permission to enter observations?", {}
     )
-    nurse = _system_information_answer("Can the ED nurse record vitals?", {})
+    nurse = _system_information_answer("Can the triage nurse record vitals?", {})
     who = _system_information_answer("Who can resolve escalation?", {})
-    assert doctor.startswith("No.") and "ED Doctor" in doctor
-    assert nurse.startswith("Yes.") and "ED Nurse" in nurse
-    assert "ED Doctor" in who and "ITD" not in who
+    assert doctor.startswith("No.") and "ED Consultant" in doctor
+    assert nurse.startswith("Yes.") and "Triage Nurse" in nurse
+    assert "ED Consultant" in who and "ITD" not in who
 
 
 def test_wal_transition_is_not_per_request_and_concurrent_writes_retry(tmp_path):

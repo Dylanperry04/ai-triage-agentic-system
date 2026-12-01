@@ -37,8 +37,7 @@ ROLE_SECURITY_ADMIN = "security_admin"
 ROLE_GOVERNANCE_AUDITOR = "governance_auditor"
 
 ALL_ROLES = {
-    ROLE_ED_NURSE, ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR,
-    ROLE_RESEARCHER, ROLE_SECURITY_ADMIN, ROLE_GOVERNANCE_AUDITOR,
+    ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR, ROLE_SECURITY_ADMIN, ROLE_GOVERNANCE_AUDITOR,
 }
 
 
@@ -69,14 +68,13 @@ def clinical_attribution_role(ctx: AuthContext, permission: str | None = None) -
     roles = getattr(ctx, "roles", None) or []
     if permission is not None:
         from app.security.authz import ROLE_PERMISSIONS, is_demo_admin
-        priority = (ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR, ROLE_ED_NURSE,
-                    ROLE_RESEARCHER, ROLE_SECURITY_ADMIN, ROLE_GOVERNANCE_AUDITOR)
+        priority = (ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR, ROLE_SECURITY_ADMIN, ROLE_GOVERNANCE_AUDITOR)
         eligible = next((role for role in priority if role in roles
                          and permission in ROLE_PERMISSIONS.get(role, set())), None)
         if eligible is not None:
             return eligible
         return ROLE_SECURITY_ADMIN if is_demo_admin(ctx) else None
-    clinical = {ROLE_ED_NURSE, ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR}
+    clinical = {ROLE_TRIAGE_NURSE, ROLE_ED_DOCTOR}
     return next((role for role in roles if role in clinical), roles[0] if roles else None)
 
 
@@ -92,10 +90,10 @@ class AuthContextProvider(Protocol):
 # Maps identity-provider group names / app roles to internal roles. The mapping
 # is intentionally explicit and configurable; unknown groups grant NO role.
 DEFAULT_GROUP_ROLE_MAP = {
-    "ed-nurses": ROLE_ED_NURSE,
     "triage-nurses": ROLE_TRIAGE_NURSE,
     "ed-doctors": ROLE_ED_DOCTOR,
-    "researchers": ROLE_RESEARCHER,
+    "ed-consultants": ROLE_ED_DOCTOR,
+    "ed_consultant": ROLE_ED_DOCTOR,
     "security-admins": ROLE_SECURITY_ADMIN,
     "governance-auditors": ROLE_GOVERNANCE_AUDITOR,
     # Allow the internal role names themselves to pass through (app-role style).
@@ -212,7 +210,7 @@ class LocalStubProvider:
         display_name: str = "Local user (identity not verified)",
     ):
         # A demo user with a broad-but-explicit role set, loudly marked as a stub.
-        self.demo_roles = demo_roles or [ROLE_RESEARCHER]
+        self.demo_roles = [role for role in demo_roles or [] if role in ALL_ROLES]
         self.source = source
         self.display_name = display_name
 
@@ -467,8 +465,6 @@ def resolve_auth_context(request_headers: Optional[dict] = None) -> AuthContext:
     # pretending it is the hospital production auth boundary.
     if local_credentialed_research_mode():
         role = os.environ.get("LOCAL_RESEARCH_ROLE", ROLE_TRIAGE_NURSE)
-        if role not in ALL_ROLES:
-            role = ROLE_TRIAGE_NURSE
         return LocalStubProvider(
             demo_roles=[role],
             source="local_fixed_role",
@@ -506,7 +502,7 @@ def resolve_auth_context(request_headers: Optional[dict] = None) -> AuthContext:
     if not demo_role:
         demo_role = os.environ.get("DEMO_ROLE") or None
     # Never reflect an arbitrary/retired client-supplied role into an effective
-    # session. Unknown roles receive the normal read-only demo default instead.
+    # session. A role must be selected or configured before accessing the workspace.
     roles = [demo_role] if demo_role in ALL_ROLES else None
     if azure_supervisor_demo_mode():
         ctx = LocalStubProvider(

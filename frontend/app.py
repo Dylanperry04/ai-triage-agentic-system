@@ -1536,7 +1536,7 @@ def _local_role_restart_hint(*, target: str) -> str:
             "that has the required permission."
         )
     if target == "model performance":
-        wanted = "researcher or governance_auditor"
+        wanted = "ed_doctor or governance_auditor"
     elif target == "security status":
         wanted = "security_admin"
     else:
@@ -1666,17 +1666,17 @@ def _render_triage_review_submission(
                           key=f"role_ro_{key_prefix}_{case_uid}")
         else:
             c1.selectbox("Reviewer role",
-                         ["triage_nurse", "ed_doctor", "researcher"],
+                         ["triage_nurse", "ed_doctor"],
                          key=f"role_{key_prefix}_{case_uid}")
         review_status = c2.selectbox(
             "Review decision",
             _review_options,
             key=f"status_{key_prefix}_{case_uid}")
         review_comment = st.text_area(
-            "Review notes", value="Clinician review required before any action.",
+            "Review notes", value="",
             key=f"comment_{key_prefix}_{case_uid}")
         assessment_exception = st.text_area(
-            "Incomplete MTS assessment exception (only if deliberately accepting with missing/conflicting observations)",
+            "Reason for accepting while MTS input is pending",
             value="", key=f"exception_{key_prefix}_{case_uid}")
         requested_fields_text = st.text_input(
             "Information needed",
