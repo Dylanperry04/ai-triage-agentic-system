@@ -61,7 +61,10 @@ for attempt in 1 2 3 4; do
 done
 
 token="$(az account get-access-token --query accessToken --output tsv)"
-for attempt in $(seq 1 12); do
+# Remote execution can be acknowledged before the probe starts. Allow time
+# for Python startup, the runtime readiness check and all four model calls.
+result_deadline=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$result_deadline" ]; do
   if result="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
     --fail --silent --max-time 7 "https://${scm_host}/api/vfs/LogFiles/${filename}")"; then
     if jq -e '.runtime_readiness.status == "PASS"' <<< "$result" >/dev/null; then
