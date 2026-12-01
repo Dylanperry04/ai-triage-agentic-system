@@ -68,6 +68,8 @@ from typing import Any, Optional
 import json
 import logging
 
+from pydantic import BaseModel, ConfigDict
+
 from app.agents.autogen_team import (
     _safe_close_model_client,
     AutoGenDependencyError,
@@ -815,6 +817,11 @@ async def run_case_uid_team_explanation(
         await _safe_close_model_client(model_client)
 
 
+class _RecordedFactSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fact_ids: list[str]
+
+
 async def run_recorded_decision_team(facts) -> dict[str, Any]:
     """Use AutoGen to select the relevant claims from a saved decision trace."""
     from app.security.identity import cloud_llm_egress_allowed
@@ -829,23 +836,37 @@ async def run_recorded_decision_team(facts) -> dict[str, Any]:
             return {"status": "NOT_CONFIGURED", "reason": "azure_openai_settings_missing"}
 
         from autogen_agentchat.agents import AssistantAgent
+        from autogen_agentchat.messages import StructuredMessage
         from autogen_agentchat.teams import RoundRobinGroupChat
 
         model_client = build_model_client(config)
+        structured_output = model_client.model_info.get("structured_output", False)
+        required_ids = json.dumps([key for key, fact in facts.items() if fact.required])
+        allowed_ids = json.dumps(list(facts))
         roles = (
-            ("IntakeAgent", "Identify the recorded recommendation and the reason for the model selection."),
-            ("ValidationAgent", "Check which facts are supported and identify any relevant incomplete checklist."),
-            ("SafetyReviewAgent", "Identify which safeguard or MTS finding changed urgency and keep those facts."),
-            ("ExplanationAgent", "Choose the facts for one short paragraph about why the saved recommendation was shown. "
-             "Include every required fact. Include optional facts only if they add useful context. "
-             'Return only a JSON object of the form {"fact_ids":["id"]}, using the supplied IDs.'),
+            ("IntakeAgent", "Identify the recorded recommendation and model selection. Reply briefly with fact IDs."),
+            ("ValidationAgent", "Identify supported facts and pending checklist inputs. Reply briefly with fact IDs."),
+            ("SafetyReviewAgent", "Identify any safeguard or MTS decision driver. Reply briefly with fact IDs."),
+            ("ExplanationAgent", 'Return one JSON object with the key "fact_ids" and an array of fact ID strings. '
+             f"The only allowed IDs are {allowed_ids}. Include every ID in {required_ids} exactly once. "
+             "Include optional IDs only when they add useful context. Use the other agents' messages as suggestions. "
+             "Copy IDs from the original task. Omit prose, explanations and any additional keys."),
         )
-        team = RoundRobinGroupChat([
-            AssistantAgent(name, model_client, system_message=(
-                "Review the supplied decision facts only. Do not invent findings or assign acuity. "
-                "Identify relevant facts by ID. " + instruction
-            )) for name, instruction in roles
-        ], max_turns=len(roles))
+        agents = [
+            AssistantAgent(
+                name,
+                model_client,
+                system_message=("Review the supplied decision facts only. Do not invent findings or assign acuity. "
+                                + instruction),
+                output_content_type=_RecordedFactSelection if name == "ExplanationAgent" and structured_output else None,
+            )
+            for name, instruction in roles
+        ]
+        team = RoundRobinGroupChat(
+            agents,
+            max_turns=len(agents),
+            custom_message_types=[StructuredMessage[_RecordedFactSelection]] if structured_output else None,
+        )
         task = json.dumps({key: {"text": fact.text, "required": fact.required} for key, fact in facts.items()})
         result = await asyncio.wait_for(team.run(task=task), timeout=EXPLANATION_DEADLINE_SECONDS)
     except (AutoGenDependencyError, ModuleNotFoundError):
@@ -855,10 +876,12 @@ async def run_recorded_decision_team(facts) -> dict[str, Any]:
         logger.warning("AutoGen deadline exceeded for saved decision explanation")
         return {"status": "ERROR", "reason": "provider_timeout"}
     except Exception as exc:
-        provider_status = getattr(exc, "status_code", None)
+        # Exceptions crossing AutoGen's runtime can lose their SDK fields.
+        provider_status = getattr(exc, "status_code", None) or getattr(model_client, "provider_http_status", None)
         reason = {
             401: "provider_authentication_failed", 403: "provider_access_denied",
             404: "provider_deployment_unavailable", 429: "provider_rate_limited",
+            500: "provider_service_error", 502: "provider_service_error", 503: "provider_service_error",
         }.get(provider_status, "provider_request_failed")
         logger.warning("AutoGen saved decision explanation failed (%s, HTTP %s)", reason, provider_status)
         return {"status": "ERROR", "reason": reason}
@@ -868,15 +891,18 @@ async def run_recorded_decision_team(facts) -> dict[str, Any]:
 
     reply = result.messages[-1] if result.messages else None
     content = getattr(reply, "content", None)
-    if getattr(reply, "source", None) == "ExplanationAgent" and isinstance(content, str) and len(content) <= 1024:
-        content = content.strip()
-        if content.startswith("```json\n") and content.endswith("```"):
-            content = content[len("```json\n"):-3]
-        try:
-            selection = json.loads(content)
-        except ValueError:
-            selection = None
-        if isinstance(selection, dict) and set(selection) == {"fact_ids"} and isinstance(selection["fact_ids"], list):
-            return {"status": "PASS", "fact_ids": selection["fact_ids"]}
+    if getattr(reply, "source", None) == "ExplanationAgent":
+        if isinstance(content, _RecordedFactSelection):
+            return {"status": "PASS", "fact_ids": content.fact_ids}
+        if isinstance(content, str) and len(content) <= 1024:
+            content = content.strip()
+            if content.startswith("```json\n") and content.endswith("```"):
+                content = content[len("```json\n"):-3]
+            try:
+                selection = _RecordedFactSelection.model_validate_json(content)
+            except ValueError:
+                selection = None
+            if selection is not None:
+                return {"status": "PASS", "fact_ids": selection.fact_ids}
     logger.warning("AutoGen returned an invalid fact selection for a saved decision explanation")
     return {"status": "SAFETY_FAIL", "reason": "unverified_fact_selection"}

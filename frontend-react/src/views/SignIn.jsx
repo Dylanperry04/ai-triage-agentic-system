@@ -15,10 +15,12 @@ const ICONS = {
   ShieldCheck,
   ScrollText,
 };
+const ROLE_ORDER = ["triage_nurse", "ed_doctor", "security_admin", "governance_auditor"];
 
 export default function SignIn({ session, onSignIn }) {
   const demo = !!session?.demo_role_switcher_available;
-  const options = (session?.all_role_options || []).filter(({ role }) => Object.hasOwn(ROLE_META, role));
+  const optionsByRole = new Map((session?.all_role_options || []).map((option) => [option.role, option]));
+  const options = ROLE_ORDER.map((role) => optionsByRole.get(role)).filter(Boolean);
 
   const [role, setRole] = useState(
     options[0]?.role || "triage_nurse",
@@ -96,8 +98,9 @@ export default function SignIn({ session, onSignIn }) {
         className="fade-up"
         style={{
           width: "100%",
-          maxWidth: 540,
-          padding: 28,
+          maxWidth: 598,
+          boxSizing: "border-box",
+          padding: "clamp(16px, 5vw, 28px)",
         }}
       >
         {!demo ? (
@@ -172,10 +175,12 @@ export default function SignIn({ session, onSignIn }) {
             </Eyebrow>
 
             <div
+              role="group"
+              aria-label="Account role"
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(3, 1fr)",
-                gap: 8,
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                gap: 10,
                 marginBottom: 16,
               }}
             >
@@ -189,6 +194,8 @@ export default function SignIn({ session, onSignIn }) {
                 return (
                   <button
                     key={roleKey}
+                      type="button"
+                      aria-pressed={active}
                     onClick={() => setRole(roleKey)}
                     className="clickable"
                     title={
@@ -199,8 +206,9 @@ export default function SignIn({ session, onSignIn }) {
                       display: "flex",
                       flexDirection: "column",
                       alignItems: "center",
-                      gap: 6,
-                      padding: "11px 6px",
+                        gap: 8,
+                        minHeight: 92,
+                        padding: "14px 8px",
                       borderRadius: 10,
                       border: `1.5px solid ${
                         active ? T.green700 : T.border
@@ -211,13 +219,13 @@ export default function SignIn({ session, onSignIn }) {
                       color: active
                         ? T.green900
                         : T.slate,
-                      fontSize: 12,
+                        fontSize: 13.5,
                       fontWeight: 600,
                       cursor: "pointer",
                       lineHeight: 1.25,
                     }}
                   >
-                    <Icon size={17} strokeWidth={2} />
+                      <Icon size={21} strokeWidth={2} aria-hidden="true" />
                     {label}
                   </button>
                 );

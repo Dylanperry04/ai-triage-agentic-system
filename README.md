@@ -140,6 +140,14 @@ Settings or Key Vault; never commit them. Without those values, the core
 workflow and ML model still run while the LLM explanation layer reports that it
 is not configured.
 
+The app's AutoGen client uses the dated Azure OpenAI deployment API.
+`AZURE_OPENAI_ENDPOINT` takes the resource root, such as
+`https://your-resource.openai.azure.com`. Use a key and deployment name from
+that same resource. The Foundry quickstart's `/openai/v1` and project API
+paths use different client configuration. The sample uses the dated API
+version `2024-10-21`. Azure reads these values from EDTRIAGE's App Service
+settings. A local `.env` is optional for workstation runs.
+
 ## Durable notifications and ACS SMS
 
 The notification bell now reads persistent, role-filtered records from the

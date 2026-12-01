@@ -137,21 +137,27 @@ def test_invalid_team_selection_returns_only_saved_facts(selection):
     assert "highest model probability (51.0%)" in result["final_explanation"]
 
 
-def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monkeypatch, tmp_path):
+@pytest.mark.parametrize("structured_output", [False, True])
+def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monkeypatch, tmp_path, structured_output):
     from autogen_ext.models.replay import ReplayChatCompletionClient
     from app.agents import autogen_multi_agent_team
 
     messages = []
+    formats = []
 
     class ObservedClient(ReplayChatCompletionClient):
         async def create(self, messages_for_agent, **kwargs):
             messages.append(messages_for_agent)
+            formats.append(kwargs.get("json_output"))
             return await super().create(messages_for_agent, **kwargs)
 
     client = ObservedClient([
         "Use the model fact.", "The case observations are missing.", "Include the matched safety check as context.",
         '{"fact_ids":["model","vital_context","checklist"]}',
-    ])
+    ], model_info={
+        "vision": False, "function_calling": True, "json_output": structured_output,
+        "structured_output": structured_output, "family": "unknown",
+    })
     monkeypatch.setattr(autogen_multi_agent_team, "load_azure_config", lambda: {"fixture": True})
     monkeypatch.setattr(autogen_multi_agent_team, "build_model_client", lambda _: client)
     evidence = {
@@ -171,6 +177,9 @@ def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monk
         case_routes.ExplanationRequest(workflow_run_id="old-run"), AuthContext()))
 
     assert len(messages) == 4
+    expected_format = autogen_multi_agent_team._RecordedFactSelection if structured_output else None
+    assert formats == [None, None, None, expected_format]
+    assert '["model", "vital_context", "checklist"]' in messages[-1][0].content
     assert "IGNORE_THIS_FREE_TEXT" not in str(messages)
     assert "case-a" not in str(messages)
     assert out["generation_status"] == "PASS"
@@ -180,6 +189,23 @@ def test_live_autogen_team_uses_all_four_roles_and_never_renders_model_text(monk
     assert "The case observations are missing" not in out["final_explanation"]
     assert "MTS checklist pending" in out["final_explanation"]
     assert out["workflow_run_id"] == "old-run"
+
+
+def test_autogen_reports_the_provider_status_when_the_runtime_wraps_the_error(monkeypatch):
+    from autogen_ext.models.replay import ReplayChatCompletionClient
+    from app.agents import autogen_multi_agent_team
+
+    class FailedClient(ReplayChatCompletionClient):
+        provider_http_status = 401
+
+        async def create(self, *args, **kwargs):
+            raise RuntimeError("Agent runtime reported a provider failure")
+
+    monkeypatch.setattr("app.security.identity.cloud_llm_egress_allowed", lambda: True)
+    monkeypatch.setattr(autogen_multi_agent_team, "load_azure_config", lambda: {"configured": True})
+    monkeypatch.setattr(autogen_multi_agent_team, "build_model_client", lambda _: FailedClient([]))
+    result = asyncio.run(autogen_multi_agent_team.run_recorded_decision_team({}))
+    assert result == {"status": "ERROR", "reason": "provider_authentication_failed"}
 
 
 def test_cloud_policy_stops_autogen_before_loading_credentials(monkeypatch):

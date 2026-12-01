@@ -261,12 +261,17 @@ def build_model_client(config: dict):
             ) from exc
         raise
 
+    model = config["model"]
+    structured_output = (
+        model in {"gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"}
+        and config["api_version"][:10] >= "2024-08-01"
+    )
     model_info = ModelInfo(
         vision=False,
         function_calling=True,
-        json_output=False,
+        json_output=structured_output,
         family="unknown",
-        structured_output=False,
+        structured_output=structured_output,
     )
     from app.notifications.tool_receipt import runtime_versions
     from app.security.tool_audit import observe_async_tool
@@ -275,19 +280,29 @@ def build_model_client(config: dict):
                 "api_version": config["api_version"], "model": config["model"]}
 
     class AuditedClient(AzureOpenAIChatCompletionClient):
+        provider_http_status: int | None = None
+
         async def create(self, *args, **kwargs):
+            self.provider_http_status = None
             async with observe_async_tool("azure_openai.chat_completion", versions=versions):
-                return await super().create(*args, **kwargs)
+                try:
+                    return await super().create(*args, **kwargs)
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None)
+                    if type(status) is int:
+                        self.provider_http_status = status
+                    raise
 
     return AuditedClient(
-        model=config["model"],
+        model=model,
         azure_endpoint=config["endpoint"],
         azure_deployment=config["deployment"],
         api_version=config["api_version"],
         api_key=config["api_key"],
         model_info=model_info,
         timeout=EXPLANATION_CALL_TIMEOUT_SECONDS,
-        max_retries=0,
+        max_retries=1 if structured_output else 0,
+        **({"temperature": 0} if structured_output else {}),
     )
 
 
