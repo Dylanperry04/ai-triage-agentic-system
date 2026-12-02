@@ -75,7 +75,7 @@ def test_resource_creation_is_manual_confirmed_and_sms_remains_disabled():
     assert "az provider register" not in workflow
 
 
-def test_single_authoritative_app_service_workflow_targets_both_apps():
+def test_single_authoritative_app_service_workflow_has_safe_target_selection():
     import json
     import yaml
     workflow_dir = ROOT / ".github" / "workflows"
@@ -88,7 +88,9 @@ def test_single_authoritative_app_service_workflow_targets_both_apps():
     assert job["needs"] == "resolve-targets"
     assert job["strategy"]["matrix"]["include"] == "${{ fromJSON(needs.resolve-targets.outputs.targets) }}"
     selection = config["jobs"]["resolve-targets"]["steps"][0]
-    assert selection["env"]["TARGET"] == "${{ inputs.target || 'both' }}"
+    assert selection["env"]["TARGET"] == (
+        "${{ inputs.target || (contains(github.event.head_commit.message, '[edtriage-only]') && 'EDTRIAGE') || 'both' }}"
+    )
     targets = json.loads(selection["env"]["TARGETS"])
     assert job["strategy"]["fail-fast"] is False
     assert {(t["app"], t["resource_group"], t["subscription"]) for t in targets} == {
@@ -127,6 +129,9 @@ def test_single_authoritative_app_service_workflow_targets_both_apps():
     assert "unzip -p deployment.zip data/uhl_demo_balanced_100.json" in deploy
     assert deploy.index("Configure the packaged Python runtime") < deploy.index("Deploy to Azure Web App")
     assert config["jobs"]["tag-release"]["needs"] == "test-and-deploy"
+    assert config["jobs"]["tag-release"]["if"] == (
+        "${{ github.event_name == 'push' && !contains(github.event.head_commit.message, '[edtriage-only]') }}"
+    )
     assert not any("git tag" in step.get("run", "") for step in job["steps"])
     assert "Triage_System" not in deploy
     assert "Triage_System" not in infrastructure
