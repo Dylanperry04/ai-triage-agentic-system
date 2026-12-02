@@ -174,13 +174,15 @@ def test_preview_intake_cannot_enter_either_retraining_export():
 def test_legacy_entered_case_is_unclassified_during_monthly_export(monkeypatch, tmp_path):
     from app.config import settings
     from app.schemas.workflow_run import WorkflowRunRecord
-    from app.storage.entered_cases import register_case
+    from app.storage import entered_cases
     from app.storage.workflow_run_repository import append_workflow_run
 
     monkeypatch.setattr(settings, "processed_dir", tmp_path)
+    monkeypatch.setattr(monthly_export, "settings", settings)
+    monkeypatch.setattr(entered_cases, "settings", settings)
     for mode in ("PATIENT_DATA_MODE", "REAL_PATIENT_DATA", "LOCAL_CREDENTIALED_RESEARCH"):
         monkeypatch.setenv(mode, "false")
-    entered = register_case("legacy-record", {"age": 46}, {"actor_user_id": "tester"})
+    entered = entered_cases.register_case("legacy-record", {"age": 46}, {"actor_user_id": "tester"})
     timestamp = "2026-08-15T10:00:00+00:00"
     legacy = _run("legacy", timestamp, entered["case_uid"])
     cohort = _run("cohort", timestamp)
