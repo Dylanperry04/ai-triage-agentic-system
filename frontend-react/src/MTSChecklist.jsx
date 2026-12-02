@@ -43,6 +43,14 @@ const otherFindingOptions = [
 ];
 const findingOptions = [["present", "Present"], ["absent", "Absent"], ...otherFindingOptions];
 const findingLabels = { ...Object.fromEntries(findingOptions), not_applicable: "Previously marked out of scope" };
+const recordedAnswerLabels = {
+  gross_deformity: "Marked deformity",
+  uncontrollable_major_haemorrhage: "Major bleeding",
+  uncontrollable_minor_haemorrhage: "Minor bleeding",
+  new_neurological_deficit_less_than_24_hours_old: "Within 24 hours",
+  new_neurological_deficit_more_than_24_hours_old: "Older than 24 hours",
+};
+const recordedAnswer = "recorded_answer";
 const choiceLayout = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 5 };
 const questionFrame = { minWidth: 0, padding: "8px 0", margin: 0, border: 0 };
 const legendStyle = { fontSize: 13.5, fontWeight: 700, padding: 0 };
@@ -53,7 +61,7 @@ function AnswerChoices({ question, options, current, onChoose, disabled }) {
   return <div role="group" aria-label={question} style={choiceLayout}>
     {options.map(([value, label]) => {
       const active = current === value;
-      const completed = active && !otherFindingOptions.some(([status]) => status === value);
+      const completed = active && value !== recordedAnswer && !otherFindingOptions.some(([status]) => status === value);
       return <button key={value} type="button" aria-pressed={active} disabled={disabled}
         aria-label={question + " · " + label}
         style={{ ...control, minHeight: 34, padding: "5px 9px", fontSize: 12, fontWeight: active ? 700 : 500,
@@ -64,6 +72,17 @@ function AnswerChoices({ question, options, current, onChoose, disabled }) {
       </button>;
     })}
   </div>;
+}
+
+function RecordedAnswerChoices({ options, current, rules, observations, ...props }) {
+  if (current !== undefined) return <AnswerChoices {...props} options={options} current={current} />;
+  // An old set of answers may be partly assessed or contradictory. Show it as
+  // the current answer without asserting a grade or changing the saved record.
+  const label = rules.map(rule => {
+    const state = findingValue(observations[rule.id]);
+    return `${recordedAnswerLabels[rule.id] || rule.label}: ${findingLabels[state]}`;
+  }).join(" · ");
+  return <AnswerChoices {...props} options={[[recordedAnswer, label], ...options]} current={recordedAnswer} />;
 }
 
 function clinicalAlternatives(group) {
@@ -283,17 +302,13 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
         || findingValue(form.observations.persistent_vomiting) === "present");
     return <fieldset key="vomiting" style={questionFrame}>
       <legend style={legendStyle}>Vomiting</legend>
-      <AnswerChoices question="Vomiting" options={options} current={recordedConflict ? undefined : currentVomiting}
-        disabled={disabled} onChoose={choose} />
+      <RecordedAnswerChoices question="Vomiting" options={options} current={recordedConflict ? undefined : currentVomiting}
+        rules={vomitingRules} observations={form.observations} disabled={disabled} onChoose={choose} />
       {currentVomiting === "blood" && !coversBlood && (
         <div role="status" style={{ color: T.red, fontSize: 12, marginTop: 4 }}>
           Vomiting with blood is not covered by this flowchart. Check the flowchart selection or escalate if needed.
         </div>
       )}
-      {(recordedConflict || currentVomiting === undefined) && <div role="status" style={{ color: T.slate, fontSize: 12, marginTop: 4 }}>
-        Review recorded vomiting answers.
-        <div>{vomitingRules.map(({ id, label }) => `${label}: ${findingLabels[findingValue(form.observations[id])]}`).join(" · ")}</div>
-      </div>}
       {vomitingHistory && <div style={{ marginTop: 5, paddingLeft: 12, borderLeft: `1px solid ${T.borderSoft}` }}>
         {renderFinding(vomitingHistory, "Previous episode of vomiting blood (last 24 hours)")}
       </div>}
@@ -312,14 +327,8 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     };
     return <fieldset key={group.label} style={questionFrame}>
       <legend style={legendStyle}>{group.label}</legend>
-      <AnswerChoices question={group.label} options={[...clinical.map(({ value, label }) => [value, label]), ...otherFindingOptions]}
-        current={current} disabled={disabled} onChoose={choose} />
-      {current === undefined && <div role="status" style={{ fontSize: 12, marginTop: 4, color: T.slate }}>
-        <strong>Review recorded answers</strong>
-        <ul style={{ paddingLeft: 17, margin: "4px 0" }}>
-          {group.rules.map(rule => <li key={rule.id}>{rule.label} · {findingLabels[getStatus(rule.id)] || "Not assessed"}</li>)}
-        </ul>
-      </div>}
+      <RecordedAnswerChoices question={group.label} options={[...clinical.map(({ value, label }) => [value, label]), ...otherFindingOptions]}
+        current={current} rules={group.rules} observations={form.observations} disabled={disabled} onChoose={choose} />
     </fieldset>;
   };
   const renderMeasurement = key => {

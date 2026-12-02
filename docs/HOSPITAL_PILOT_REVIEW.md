@@ -37,6 +37,8 @@ The reported 24.22 °C reassessment was saved as Celsius. It converted to about 
 
 Uncontrolled bleeding and neurological-deficit onset allow both findings when they concern different sites or deficits. Exsanguinating haemorrhage remains a distinct finding because it uses a different clinical criterion. Pain character and pain intensity also capture distinct evidence. The grouped answers retain their underlying discriminator IDs and the evaluation order. The bedside controls offer present and absent or a suitable grade, plus not assessed, repeat pending and unavailable. Historical answers remain readable. [Manchester Triage Group IT specification](https://www.triagenet.net/content/mts_it_specification.pdf#page=1)
 
+If previously recorded findings do not match one of the grouped choices, the question shows their exact statuses as the selected answer button. Viewing that selection preserves the earlier evidence. Choosing a different answer replaces it and triggers reassessment.
+
 ## Review walkthrough
 
 1. Open [ALTER pilot preview](http://127.0.0.1:8778/) on this workstation. Choose **Triage Nurse → Jennifer Khan → Open workspace**.
@@ -48,7 +50,7 @@ Uncontrolled bleeding and neurological-deficit onset allow both findings when th
 
 ## Verification
 
-- The running preview uses application revision `1b84c6f7967ecce6eb2107882f7a46a46a535434` and entry bundle `index-ACo-ZPqO.js`.
+- The running preview uses application revision `973a9c72cfa756812e04a93905a3c3a70ad978ba` and entry bundle `index-Da9pVrnW.js`.
 - An isolated HTTP walkthrough saved and reopened an assessment for each of the eight flowcharts. Every grouped response retained its matching rule IDs and the complete rule trace. The React regressions verify the common checkbox states, mutually exclusive choices, reuse of older responses, removal of duplicate finding controls, and a valid Acuity 1 result without a model warning on the recommendation card. Browser access was unavailable for this build.
 - An earlier round verified that the abdominal pain chart ordered the four vomiting patterns by urgency. The chest-pain chart requested flowchart review when blood was recorded and still matched the hidden oxygen saturation rule.
 - In the browser, selecting Moderate cleared Severe. Pleuritic pain remained unassessed. A persistent-vomiting selection stayed selected after saving. Recording a new temperature required a fresh value. Entering `37,01` saved and reopened as exactly `37.01 °C`, and the updated assessment displayed CatBoost probabilities.
@@ -58,7 +60,7 @@ Uncontrolled bleeding and neurological-deficit onset allow both findings when th
 - An HTTP walkthrough with the actual application and pinned model returned CatBoost probabilities for a newly entered case. It verified withdrawal of probabilities after an unsupported complaint, changes after re-entry and reassessment, movement from Triage Queue to Review Queue, and 23 chronological journey records for that case, including three reassessments. A parallel duplicate intake yielded one case. A duplicate confirmation produced one clinical decision. Invalid inputs, a stale observation edit and a denied role were rejected.
 - A separate isolated worker started with the pinned artifact missing. Readiness returned 503 and ML probabilities were absent. The recorded respiratory-rate safeguard still ran. Restoring the verified artifact brought readiness to 200. Retrying generated a fresh prediction with a new audit ID, and reopening returned that ID.
 - An isolated nurse and consultant handoff kept bloodwork and respiratory rate pending independently, linked both responses to a saved assessment and delivered one alert to the consultant. The trend retained the seven intake measurements and counted one repeat vital-sign assessment.
-- The backend suite passed 1,602 tests with 21 skips. The frontend passed 154 tests, including automatic reassessment, debouncing, and manual retry after a save fails. The production build, workflow lint and diff whitespace checks passed. The suites emitted dependency and React test warnings.
+- The backend suite passed 1,602 tests with 21 skips. The frontend passed 155 tests, including automatic reassessment, retry after a failed save, and the saved partial answers on the Deformity, Uncontrolled bleeding and Neurological deficit onset questions. The production build, workflow lint and diff whitespace checks passed. The suites emitted dependency and React test warnings.
 - Four cases created during earlier verification were isolated from the review workspace. Both other staff-entered cases and the preloaded cohort were preserved. The original workspace data remains available.
 
 ## Hospital environment gates

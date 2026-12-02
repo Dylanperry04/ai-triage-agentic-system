@@ -262,10 +262,9 @@ it("keeps legacy conflicting answers unchanged until a clinician records a repla
   api.mtsChecklist.mockResolvedValue(response);
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
-  expect(await screen.findByText("Review recorded answers", { selector: "strong" })).toBeTruthy();
-  expect(screen.getByText("Severe pain · Present")).toBeTruthy();
-  expect(screen.getByText("Moderate pain · Present")).toBeTruthy();
-  expect(screen.getByText(/Vomiting blood: Unavailable · Persistent vomiting: Present/)).toBeTruthy();
+  expect(await screen.findByRole("button", { name: /Pain severity · Severe pain: Present · Moderate pain: Present/, pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Vomiting · Vomiting blood: Unavailable · Persistent vomiting: Present/, pressed: true })).toBeTruthy();
+  expect(screen.queryByText(/Review recorded (vomiting )?answers/)).toBeNull();
   expect(screen.getByRole("button", { name: "Vomiting · Persistent vomiting, no blood" }).getAttribute("aria-pressed")).toBe("false");
   expect(screen.getByRole("button", { name: "Pain severity · Severe" }).getAttribute("aria-pressed")).toBe("false");
   fireEvent.click(screen.getByText("Save"));
@@ -279,6 +278,53 @@ it("keeps legacy conflicting answers unchanged until a clinician records a repla
     expect(next[id]).toMatchObject({ state: "unavailable", value: null });
   }
   expect(next.persistent_vomiting).toEqual(observations.persistent_vomiting);
+});
+
+it("shows saved partial answers as buttons under their clinical questions", async () => {
+  const response = checklistResponse("a");
+  const chart = response.catalog.flowcharts.chest_pain;
+  const rules = [
+    ["gross_deformity", "Gross deformity"], ["deformity", "Deformity"],
+    ["uncontrollable_major_haemorrhage", "Uncontrollable major haemorrhage"],
+    ["uncontrollable_minor_haemorrhage", "Uncontrollable minor haemorrhage"],
+    ["new_neurological_deficit_less_than_24_hours_old", "New neurological deficit less than 24 hours old"],
+    ["new_neurological_deficit_more_than_24_hours_old", "New neurological deficit more than 24 hours old"],
+  ].map(([id, label]) => ({ id, label }));
+  response.catalog = { ...response.catalog, flowcharts: { chest_pain: {
+    ...chart, rules: [...chart.rules, ...rules],
+  } } };
+  const observations = {
+    deformity: { state: "assessed", value: true },
+    uncontrollable_minor_haemorrhage: { state: "assessed", value: false },
+    new_neurological_deficit_more_than_24_hours_old: { state: "assessed", value: false },
+  };
+  response.checklist = { flowchart_id: "chest_pain", flowchart_confirmed: true, observations };
+  api.mtsChecklist.mockResolvedValue(response);
+  api.saveMtsChecklist.mockImplementation(async (_, body) => ({ status: "saved", revision: "saved", checklist: body }));
+  render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
+
+  const recorded = await screen.findByRole("button", {
+    name: "Deformity · Marked deformity: Not assessed · Deformity: Present", pressed: true,
+  });
+  const deformity = recorded.closest('[role="group"]');
+  expect(within(deformity).getByRole("button", { name: "Deformity · Deformity, not marked", pressed: false })).toBeTruthy();
+  expect(screen.getByRole("button", {
+    name: "Uncontrolled bleeding · Major bleeding: Not assessed · Minor bleeding: Absent", pressed: true,
+  })).toBeTruthy();
+  expect(screen.getByRole("button", {
+    name: "Neurological deficit onset · Within 24 hours: Not assessed · Older than 24 hours: Absent", pressed: true,
+  })).toBeTruthy();
+  expect(screen.queryByText("Review recorded answers")).toBeNull();
+  fireEvent.click(recorded);
+  expect(api.saveMtsChecklist).not.toHaveBeenCalled();
+
+  fireEvent.click(within(deformity).getByRole("button", { name: "Deformity · Marked deformity" }));
+  await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
+  expect(api.saveMtsChecklist.mock.calls[0][1].observations).toMatchObject({
+    ...observations, gross_deformity: { state: "assessed", value: true },
+  });
+  expect(api.saveMtsChecklist.mock.calls[0][1].observations.uncontrollable_major_haemorrhage).toBeUndefined();
+  expect(api.saveMtsChecklist.mock.calls[0][1].observations.new_neurological_deficit_less_than_24_hours_old).toBeUndefined();
 });
 
 it("groups heat, deformity, uncontrolled bleeding and deficit timing without duplicate answer controls", async () => {
