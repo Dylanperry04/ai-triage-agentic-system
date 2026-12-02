@@ -398,8 +398,7 @@ export default function App() {
   const canAttachSupportingFiles = session.supporting_file_handoff_available &&
     (session.roles || []).includes("triage_nurse") &&
     (session.permissions || []).includes("can_provide_requested_information");
-  const canRegisterCase = (session.roles || []).includes("triage_nurse") &&
-    (session.permissions || []).includes("can_record_mts_checklist");
+  const canRegisterCase = session.can_register_case === true;
   const presentation = Boolean(meta?.presentation_ui_mode);
   const searchActive = query.trim().length > 0;
 
@@ -446,7 +445,7 @@ export default function App() {
           </main>
         </div>
       </div>
-      {intakeOpen && <CaseIntake onClose={() => setIntakeOpen(false)} onCreated={openCreatedCase} />}
+      {canRegisterCase && intakeOpen && <CaseIntake onClose={() => setIntakeOpen(false)} onCreated={openCreatedCase} />}
       <Toasts toasts={toasts} />
     </>
   );

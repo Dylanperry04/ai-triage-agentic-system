@@ -24,6 +24,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   api.authSession.mockResolvedValue({
     authenticated: true, roles: ["triage_nurse"], visible_tabs: ["triage_review", "review_queue"],
+    can_register_case: true,
     permissions: ["can_view_case", "can_view_workflow_queue", "can_record_mts_checklist", "can_run_triage_assessment"],
   });
   api.systemMeta.mockResolvedValue({});
@@ -42,11 +43,11 @@ beforeEach(() => {
   }));
 });
 
-async function openDraft() {
+async function openDraft({ confirmed = true } = {}) {
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
   const airway = await screen.findByLabelText("Airway compromise · Present");
-  fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
+  if (confirmed) fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
   fireEvent.click(airway);
   return airway;
 }
@@ -110,7 +111,7 @@ it("waits for a successful save before navigating and keeps a failed draft intac
 });
 
 it("keeps a searched-out draft and requires confirmation for notifications and sign-out", async () => {
-  const airway = await openDraft();
+  const airway = await openDraft({ confirmed: false });
   fireEvent.change(screen.getByPlaceholderText("Search by complaint, patient, or stay..."), { target: { value: "case b" } });
   await waitFor(() => expect(screen.queryByRole("button", { name: "Open Case a" })).toBeNull());
   expect(airway.getAttribute("aria-pressed")).toBe("true");
@@ -206,4 +207,16 @@ it("opens and assesses the newly saved case rather than a preloaded case", async
   await waitFor(() => expect(api.createCase).toHaveBeenCalledWith(expect.objectContaining({ chiefcomplaint: "Chest pain", age: 48 })));
   expect(await screen.findByText("Staff-entered case")).toBeTruthy();
   await waitFor(() => expect(api.ensureAssessment).toHaveBeenLastCalledWith("new-case"));
+});
+
+it.each(["triage_nurse", "security_admin"])("hides case entry when the %s session cannot register", async role => {
+  api.authSession.mockResolvedValue({
+    authenticated: true, roles: [role], visible_tabs: ["triage_review"],
+    permissions: ["can_view_case", "can_record_mts_checklist"], can_register_case: false,
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
+  await screen.findByText("Triage worklist");
+  expect(screen.queryByRole("button", { name: "New case" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "New case" })).toBeNull();
 });

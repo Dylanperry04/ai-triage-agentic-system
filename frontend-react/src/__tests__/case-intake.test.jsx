@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import CaseIntake from "../CaseIntake.jsx";
 import { api } from "../api.js";
@@ -57,6 +57,26 @@ describe("case entry", () => {
     expect(retry[0]).not.toHaveProperty("model_complaint_category");
   });
 
+  it("uses one explicit sex choice and submits N/A when selected", async () => {
+    api.createCase.mockResolvedValue({ case_uid: "new-case" });
+    render(<CaseIntake onClose={vi.fn()} onCreated={vi.fn()} />);
+    const choices = within(screen.getByRole("group", { name: "Gender" }));
+    const male = choices.getByRole("button", { name: "Male" });
+    const female = choices.getByRole("button", { name: "Female" });
+    const unavailable = choices.getByRole("button", { name: "N/A" });
+    expect(choices.queryByRole("button", { pressed: true })).toBeNull();
+    fireEvent.click(male);
+    expect(choices.getAllByRole("button", { pressed: true })).toEqual([male]);
+    fireEvent.click(female);
+    expect(choices.getAllByRole("button", { pressed: true })).toEqual([female]);
+    fireEvent.click(unavailable);
+    expect(choices.getAllByRole("button", { pressed: true })).toEqual([unavailable]);
+    fireEvent.change(screen.getByLabelText("Presenting complaint"), { target: { value: "Chest pain" } });
+    fireEvent.change(screen.getByLabelText("Age (years)"), { target: { value: "46" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create case" }));
+    await waitFor(() => expect(api.createCase).toHaveBeenCalledWith(expect.objectContaining({ gender: "N/A" })));
+  });
+
   it("uses the time of registration by default and supports an explicit date and time", async () => {
     api.createCase.mockResolvedValue({ case_uid: "new-case" });
     render(<CaseIntake onClose={vi.fn()} onCreated={vi.fn()} />);
@@ -76,5 +96,18 @@ describe("case entry", () => {
     await waitFor(() => expect(api.createCase).toHaveBeenCalledWith(expect.objectContaining({
       arrival_time: new Date("2025-11-20T14:35").toISOString(),
     })));
+  });
+
+  it("blocks submission silently if registration becomes unavailable after opening", async () => {
+    api.intakeOptions.mockResolvedValue({ can_register: false, complaint_categories: ["CHEST PAIN"] });
+    render(<CaseIntake onClose={vi.fn()} onCreated={vi.fn()} />);
+    await screen.findByRole("option", { name: "CHEST PAIN" });
+    fireEvent.change(screen.getByLabelText("Presenting complaint"), { target: { value: "Chest pain" } });
+    fireEvent.change(screen.getByLabelText("Age (years)"), { target: { value: "46" } });
+    const create = screen.getByRole("button", { name: "Create case" });
+    expect(create.disabled).toBe(true);
+    fireEvent.submit(create.closest("form"));
+    expect(api.createCase).not.toHaveBeenCalled();
+    expect(screen.queryByText(/authorised Triage Nurse workspace/)).toBeNull();
   });
 });

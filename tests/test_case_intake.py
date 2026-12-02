@@ -1,4 +1,6 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor
+import json
 from uuid import uuid4
 
 import pytest
@@ -15,10 +17,16 @@ NURSE = {"X-Demo-Role": "triage_nurse", "X-Demo-User": "Intake review"}
 def intake(tmp_path, monkeypatch):
     from app.config import settings
     monkeypatch.setattr(settings, "processed_dir", tmp_path)
+    monkeypatch.setenv("ACCESS_AUDIT_DIR", str(tmp_path))
+    monkeypatch.delenv("DEMO_ROLE", raising=False)
     for module in ("app.api.case_resolver", "app.storage.entered_cases"):
         monkeypatch.setattr(f"{module}.settings", settings)
-    monkeypatch.setenv("AUTH_MODE", "demo")
-    for name in ("PATIENT_DATA_MODE", "REAL_PATIENT_DATA", "LOCAL_CREDENTIALED_RESEARCH", "TRUSTED_AUTH_PROXY"):
+    monkeypatch.setenv("AUTH_PROVIDER", "demo")
+    for name in (
+        "PATIENT_DATA_MODE", "REAL_PATIENT_DATA", "LOCAL_CREDENTIALED_RESEARCH", "TRUSTED_AUTH_PROXY",
+        "AUTH_REQUIRED", "AZURE_SUPERVISOR_DEMO_MODE", "ALLOW_FULL_MIMIC_IN_AZURE_DEMO",
+        "REAL_MIMIC_DEMO_ACKNOWLEDGED", "ALTER_HOSTED_PREVIEW_INTAKE",
+    ):
         monkeypatch.setenv(name, "false")
     monkeypatch.delenv("WEBSITE_SITE_NAME", raising=False)
     return TestClient(app, client=("127.0.0.1", 50000)), tmp_path
@@ -43,11 +51,13 @@ def test_fresh_entry_runs_pinned_catboost_and_reopens_same_audit_evidence(intake
     client, data = intake
     options = client.get("/case-intake/options", headers=NURSE).json()
     assert options["can_register"]
+    assert client.get("/auth/session", headers=NURSE).json()["can_register_case"]
     assert "CHEST PAIN" in options["complaint_categories"]
     uid = _create(client)
     listed = client.get("/cases?limit=1", headers=NURSE).json()["cases"][0]
     assert listed["case_uid"] == uid
     assert listed["record_origin"] == "staff_entered"
+    assert "gender" not in listed["demographics"]
     assert listed["triage"]["chiefcomplaint"] == "Tight chest when walking"
     assert listed["triage"]["temperature_unit"] == "C"
     checklist = client.get(f"/cases/{uid}/mts-checklist", headers=NURSE).json()
@@ -62,12 +72,32 @@ def test_fresh_entry_runs_pinned_catboost_and_reopens_same_audit_evidence(intake
     assert set(result["class_probabilities"]) == {"1", "2", "3", "4", "5"}
     assert sum(result["class_probabilities"].values()) == pytest.approx(1)
     run = read_workflow_run(data / "workflow_runs.jsonl", result["workflow_run_id"], uid)
+    assert run["intake_scope"] == "preview"
     assert run["input_snapshot"]["presenting_complaint"] == "CHEST PAIN"
     assert run["input_snapshot"]["temperature"] == pytest.approx(98.24)
     assert run["input_snapshot"]["heartrate"] == 84
     assert run["input_snapshot"]["pain"] == 3
     assert run["mts_assessment"]["presenting_complaint"] == "Tight chest when walking"
     assert client.post(url, headers=NURSE).json()["workflow_run_id"] == result["workflow_run_id"]
+
+
+def test_intake_persists_each_sex_option_without_changing_model_inputs(intake):
+    client, data = intake
+    expected_probabilities = None
+    for gender in ("M", "F", "N/A"):
+        response = client.post("/case-intake/cases", headers=NURSE, json=_body(gender=gender))
+        assert response.status_code == 201, response.text
+        created = response.json()
+        uid = created["case_uid"]
+        assert created["demographics"]["gender"] == gender
+        assert client.get(f"/cases/{uid}", headers=NURSE).json()["demographics"]["gender"] == gender
+        result = client.post(f"/cases/{uid}/assessments", headers=NURSE).json()
+        assert result["ml_prediction_available"]
+        run = read_workflow_run(data / "workflow_runs.jsonl", result["workflow_run_id"], uid)
+        assert "gender" not in run["input_snapshot"]
+        if expected_probabilities is None:
+            expected_probabilities = result["class_probabilities"]
+        assert result["class_probabilities"] == pytest.approx(expected_probabilities)
 
 
 def test_distinct_new_cases_match_the_pinned_estimator(intake):
@@ -154,13 +184,187 @@ def test_duplicate_entry_is_atomic_and_role_restrictions_are_enforced(intake):
     assert first.json()["case_uid"] == retry.json()["case_uid"]
     assert client.post("/case-intake/cases", headers=NURSE,
                        json={**body, "age": 51}).status_code == 409
-    for role in ("ed_doctor", "security_admin", "governance_auditor"):
-        assert client.post("/case-intake/cases", headers={"X-Demo-Role": role},
-                           json=_body()).status_code == 403
+    for role in ("ed_doctor", "governance_auditor"):
+        headers = {"X-Demo-Role": role}
+        assert not client.get("/auth/session", headers=headers).json()["can_register_case"]
+        assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+
+
+def test_hosted_intake_requires_verified_nurse_and_advertises_the_same_gate(intake, monkeypatch):
+    client, data = intake
+    monkeypatch.setenv("WEBSITE_SITE_NAME", "intake-test")
+    session = client.get("/auth/session", headers=NURSE).json()
+    assert session["roles"] == ["triage_nurse"]
+    assert not session["can_register_case"]
+    assert not client.get("/case-intake/options", headers=NURSE).json()["can_register"]
+    assert client.post("/case-intake/cases", headers=NURSE, json=_body()).status_code == 403
+    assert not (data / "entered_cases.sqlite3").exists()
+
+    monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    principal = {"claims": [{"typ": "oid", "val": "verified-test-nurse"},
+                            {"typ": "roles", "val": "triage_nurse"}]}
+    headers = {"X-MS-CLIENT-PRINCIPAL": base64.b64encode(json.dumps(principal).encode()).decode()}
+    session = client.get("/auth/session", headers=headers).json()
+    assert session["can_register_case"]
+    assert session["source"] == "azure_trusted_header"
+    assert client.get("/case-intake/options", headers=headers).json()["can_register"]
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 201
+    principal["claims"][1]["val"] = "security_admin"
+    headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(json.dumps(principal).encode()).decode()
+    assert not client.get("/auth/session", headers=headers).json()["can_register_case"]
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+
+
+_PREVIEW_SUBJECT = "61f73c86-1f93-4f4d-8dd1-2be2dd0781c4"
+
+
+def _preview_headers(role="triage_nurse", provider="aad", *, subject=_PREVIEW_SUBJECT, service_identity=False):
+    claims = [
+        {"typ": "name", "val": "Private Test Account"},
+        {"typ": "email", "val": "private-tester@example.org"},
+    ]
+    if subject:
+        claims.append({"typ": "http://schemas.microsoft.com/identity/claims/objectidentifier", "val": subject})
+    if service_identity:
+        claims.append({"typ": "idtyp", "val": "app"})
+    principal = {"auth_typ": provider, "claims": claims}
+    return {
+        "X-Demo-Role": role, "X-Demo-User": "Preview persona",
+        "X-MS-CLIENT-PRINCIPAL": base64.b64encode(json.dumps(principal).encode()).decode(),
+    }
+
+
+@pytest.fixture
+def hosted_preview(intake, monkeypatch):
+    from app.config import settings
+    _, data = intake
+    monkeypatch.setattr(settings, "uhl_case_cohort", "demo_balanced_100")
+    monkeypatch.setenv("WEBSITE_SITE_NAME", "EDTRIAGE")
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+    monkeypatch.setenv("ALTER_HOSTED_PREVIEW_INTAKE", "true")
+    return TestClient(app, client=("192.0.2.10", 50000)), data
+
+
+@pytest.mark.parametrize("role", ["triage_nurse", "security_admin"])
+def test_hosted_preview_entry_requires_a_verified_entra_subject_and_records_the_selected_role(hosted_preview, role):
+    from app.security.redaction import pseudonymous_case_uid
+    from app.storage.entered_cases import get_entered_case
+
+    client, _ = hosted_preview
+    headers = _preview_headers(role)
+    session = client.get("/auth/session", headers=headers).json()
+    assert session["can_register_case"]
+    assert session["roles"] == [role]
+    assert session["is_demo_identity"]
+    assert client.get("/case-intake/options", headers=headers).json()["can_register"]
+    body = _body(gender="N/A")
+    created = client.post("/case-intake/cases", headers=headers, json=body)
+    assert created.status_code == 201, created.text
+    assert created.json()["demographics"]["gender"] == "N/A"
+    assert "private-tester" not in created.text and _PREVIEW_SUBJECT not in created.text
+    uid = created.json()["case_uid"]
+    record = get_entered_case(uid)
+    actor = record["audit_metadata"]
+    assert actor["actor_identity_verified"] is True
+    assert actor["actor_role"] == role
+    assert actor["actor_user_id"] == pseudonymous_case_uid("edtriage-preview-actor", _PREVIEW_SUBJECT)
+    assert actor["actor_display_name"] is None
+    assert actor["intake_scope"] == "preview"
+    assert _PREVIEW_SUBJECT not in str(record) and "Private Test Account" not in str(record)
+    assert client.post("/case-intake/cases", headers=headers, json=body).json()["case_uid"] == uid
+    other_user = _preview_headers(role, subject=str(uuid4()))
+    assert client.post("/case-intake/cases", headers=other_user, json=body).status_code == 409
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("ALTER_HOSTED_PREVIEW_INTAKE", "false"),
+    ("WEBSITE_SITE_NAME", "different-webapp"),
+    ("WEBSITE_AUTH_ENABLED", "false"),
+    ("REAL_PATIENT_DATA", "true"),
+    ("ALLOW_FULL_MIMIC_IN_AZURE_DEMO", "true"),
+    ("REAL_MIMIC_DEMO_ACKNOWLEDGED", "true"),
+])
+def test_hosted_preview_setup_restrictions_apply_to_session_options_and_post(hosted_preview, monkeypatch, setting, value):
+    client, data = hosted_preview
+    monkeypatch.setenv(setting, value)
+    headers = _preview_headers()
+    assert not client.get("/auth/session", headers=headers).json()["can_register_case"]
+    options = client.get("/case-intake/options", headers=headers)
+    if options.status_code == 200:
+        assert not options.json()["can_register"]
+    else:
+        assert options.status_code == 403
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+    assert not (data / "entered_cases.sqlite3").exists()
+
+
+@pytest.mark.parametrize("headers", [
+    NURSE, {**NURSE, "X-MS-CLIENT-PRINCIPAL": "invalid"},
+    _preview_headers(provider="github"), _preview_headers(subject=None), _preview_headers(service_identity=True),
+    _preview_headers(role=""), _preview_headers(role="ed_doctor"), _preview_headers(role="governance_auditor"),
+])
+def test_hosted_preview_rejects_unverified_subjects_and_other_workspaces(hosted_preview, headers):
+    client, data = hosted_preview
+    assert not client.get("/auth/session", headers=headers).json()["can_register_case"]
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+    assert not (data / "entered_cases.sqlite3").exists()
+
+
+def test_hosted_preview_requires_an_explicit_workspace_selection(hosted_preview, monkeypatch):
+    client, data = hosted_preview
+    monkeypatch.setenv("DEMO_ROLE", "triage_nurse")
+    headers = _preview_headers()
+    headers.pop("X-Demo-Role")
+    session = client.get("/auth/session", headers=headers).json()
+    assert session["roles"] == ["triage_nurse"]
+    assert not session["can_register_case"]
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+    assert not (data / "entered_cases.sqlite3").exists()
+
+
+def test_local_itd_can_create_a_preview_entry(intake):
+    from app.storage.entered_cases import get_entered_case
+
+    client, _ = intake
+    headers = {"X-Demo-Role": "security_admin"}
+    assert client.get("/auth/session", headers=headers).json()["can_register_case"]
+    assert client.get("/case-intake/options", headers=headers).json()["can_register"]
+    response = client.post("/case-intake/cases", headers=headers, json=_body())
+    assert response.status_code == 201, response.text
+    actor = get_entered_case(response.json()["case_uid"])["audit_metadata"]
+    assert actor["actor_role"] == "security_admin"
+    assert actor["intake_scope"] == "preview"
+    assert actor["actor_identity_verified"] is False
+
+
+@pytest.mark.parametrize("profile", ["PATIENT_DATA_MODE", "LOCAL_CREDENTIALED_RESEARCH"])
+def test_preview_intake_remains_closed_in_sensitive_profiles(hosted_preview, monkeypatch, profile):
+    from app.api import auth_dependencies, intake_routes
+
+    client, data = hosted_preview
+    monkeypatch.setenv(profile, "true")
+    # This exercises the intake boundary independently of the deployment's
+    # mandatory durable access-audit sink in patient-data mode.
+    monkeypatch.setattr(auth_dependencies, "record_access", lambda *args, **kwargs: None)
+    monkeypatch.setattr(intake_routes, "record_access", lambda *args, **kwargs: None)
+    if profile == "PATIENT_DATA_MODE":
+        monkeypatch.setenv("TRUSTED_AUTH_PROXY", "true")
+        principal = {"claims": [{"typ": "oid", "val": _PREVIEW_SUBJECT}, {"typ": "roles", "val": "triage_nurse"}]}
+        headers = {"X-MS-CLIENT-PRINCIPAL": base64.b64encode(json.dumps(principal).encode()).decode()}
+    else:
+        headers = _preview_headers()
+    session = client.get("/auth/session", headers=headers).json()
+    assert session["roles"] == ["triage_nurse"]
+    assert not session["can_register_case"]
+    assert not client.get("/case-intake/options", headers=headers).json()["can_register"]
+    assert client.post("/case-intake/cases", headers=headers, json=_body()).status_code == 403
+    assert not (data / "entered_cases.sqlite3").exists()
 
 
 @pytest.mark.parametrize("changes", [
     {"age": True}, {"heartrate": True}, {"o2sat": 101}, {"temperature": 98.6},
+    {"gender": "unknown"}, {"gender": True},
     {"sbp": 55, "dbp": 60}, {"chiefcomplaint": "   "}, {"chiefcomplaint": "abdominal pain"},
     {"model_complaint_category": "Unrecognised"},
 ])

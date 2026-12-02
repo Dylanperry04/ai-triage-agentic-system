@@ -1137,12 +1137,13 @@ def run_assessment(case_uid: str,
     # assessment without its audit row cannot later be linked safely to a
     # clinician label, so this is fail-closed in every runtime profile.
     from datetime import datetime, timezone
-    from app.schemas.workflow_run import build_workflow_run_record
+    from app.schemas.workflow_run import build_workflow_run_record, case_intake_scope
     from app.storage.workflow_run_repository import append_workflow_run
     from app.config import settings as _settings
     _rec = build_workflow_run_record(
         result, run_id=run_id,
         timestamp_utc=datetime.now(timezone.utc).isoformat(), ctx=ctx)
+    _rec.intake_scope = case_intake_scope(rc.case)
     if prefer_saved:
         _attribute_automatic_assessment(_rec, ctx, "automatic_case_assessment", "ALTER automatic assessment")
     append_workflow_run(_settings.processed_dir / "workflow_runs.jsonl", _rec)
@@ -2342,7 +2343,7 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     import uuid as _uuid
     from datetime import datetime, timezone
     from app.config import settings as _settings
-    from app.schemas.workflow_run import build_workflow_run_record
+    from app.schemas.workflow_run import build_workflow_run_record, case_intake_scope
     from app.storage.workflow_run_repository import append_workflow_run
 
     now = datetime.now(timezone.utc).isoformat()
@@ -2353,6 +2354,7 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     new_run_record = build_workflow_run_record(
         new_result, new_workflow_run_id, now, ctx=ctx,
     )
+    new_run_record.intake_scope = case_intake_scope(rc.case)
     observation_permission = authz.PERM_UPDATE_VITALS if body.updated_vitals else authz.PERM_PROVIDE_REQUESTED_INFORMATION
     actor_role = _primary_role(ctx, observation_permission)
     _attribute_automatic_assessment(new_run_record, ctx, "automatic_followup_after_observations",

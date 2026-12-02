@@ -45,6 +45,7 @@ data/raw/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite3-*
 
 # Runtime output and audit logs
 logs/
@@ -77,4 +78,5 @@ data/processed/case_workflow_state.jsonl
 data/processed/supporting_uploads/
 data/processed/notifications.sqlite3*
 data/processed/tool_calls.jsonl
+data/processed/monthly_retraining/
 data/cache/

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.api.auth_dependencies import get_auth_context, requires
+from app.api.intake_routes import case_entry_available
 from app.security import authz
 from app.security.access_audit import record_access
 from app.security.identity import (
@@ -49,10 +50,13 @@ def _ctx_payload(ctx: AuthContext) -> Dict[str, Any]:
 
 
 @router.get("/auth/session")
-def auth_session(ctx: AuthContext = Depends(get_auth_context), request: Request = None) -> Dict[str, Any]:
+def auth_session(ctx: AuthContext = Depends(get_auth_context), request: Request = None,
+                 response: Response = None) -> Dict[str, Any]:
     """Return the backend-resolved session/permission view for the frontend."""
     import os
 
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     patient = os.environ.get("PATIENT_DATA_MODE", "").lower() == "true"
     auth_provider = os.environ.get("AUTH_PROVIDER", "demo").lower()
     local_research = local_credentialed_research_mode()
@@ -81,6 +85,7 @@ def auth_session(ctx: AuthContext = Depends(get_auth_context), request: Request 
         demo_role_switcher_reason = "enabled for the local role-selection profile only"
     else:
         demo_role_switcher_reason = "disabled by configuration"
+    client_host = request.client.host if request and request.client else None
     return {
         **_ctx_payload(ctx),
         "all_roles": sorted(ALL_ROLES),
@@ -99,8 +104,8 @@ def auth_session(ctx: AuthContext = Depends(get_auth_context), request: Request 
         ),
         "azure_supervisor_demo_mode": azure_demo,
         "real_authentication": not bool(ctx.is_demo_stub),
-        "supporting_file_handoff_available": supporting_file_handoff_available(
-            ctx, request.client.host if request and request.client else None),
+        "supporting_file_handoff_available": supporting_file_handoff_available(ctx, client_host),
+        "can_register_case": case_entry_available(ctx, request),
         "logout_url": "/.auth/logout?post_logout_redirect_uri=%2F" if (
             ctx.authenticated and ctx.source == "azure_trusted_header" and not ctx.is_demo_stub) else None,
         "current_mode": (

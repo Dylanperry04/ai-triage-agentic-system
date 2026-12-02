@@ -68,6 +68,94 @@ it("commits typed vitals after editing and keeps a failed autosave available for
   } finally { vi.useRealTimers(); }
 });
 
+it("keeps answering during a save and submits the latest edits against the acknowledged revision", async () => {
+  const initial = checklistResponse("a");
+  initial.checklist = { flowchart_id: "chest_pain", flowchart_confirmed: true, observations: {}, notes: "" };
+  api.mtsChecklist.mockResolvedValue(initial);
+  let releaseFirstSave;
+  const time = "2026-03-20T14:10:00Z";
+  api.saveMtsChecklist.mockImplementationOnce((_, body) => new Promise(resolve => {
+    releaseFirstSave = () => resolve({
+      revision: "first", checklist: { ...body, expected_observations_at: time },
+    });
+  })).mockImplementation(async (_, body) => ({ revision: "second", checklist: body }));
+  const onSaved = vi.fn();
+  render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} onSaved={onSaved} />);
+  fireEvent.click(await screen.findByLabelText("Airway compromise · Present"));
+  fireEvent.click(screen.getByText("Save"));
+  await screen.findByText("Saving…");
+
+  const cardiac = screen.getByLabelText("Cardiac pain · Present");
+  expect(cardiac.disabled).toBe(false);
+  cardiac.focus();
+  fireEvent.click(cardiac);
+  await act(async () => releaseFirstSave());
+  expect(screen.getByLabelText("Cardiac pain · Present")).toBe(cardiac);
+  expect(document.activeElement).toBe(cardiac);
+  expect(cardiac.getAttribute("aria-pressed")).toBe("true");
+  expect(onSaved).not.toHaveBeenCalled();
+
+  await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledTimes(2));
+  expect(api.saveMtsChecklist).toHaveBeenLastCalledWith("a", expect.objectContaining({
+    expected_revision: "first", expected_observations_at: time,
+    observations: expect.objectContaining({
+      airway_compromise: expect.objectContaining({ state: "assessed", value: true }),
+      cardiac_pain: expect.objectContaining({ state: "assessed", value: true }),
+    }),
+  }));
+  expect(onSaved).toHaveBeenCalledExactlyOnceWith("a", expect.objectContaining({ revision: "second" }), true);
+});
+
+it("keeps the checklist mounted when the worklist reports the saved revision", async () => {
+  const initial = checklistResponse("a");
+  initial.checklist = { flowchart_id: "chest_pain", flowchart_confirmed: true, observations: {}, notes: "" };
+  api.mtsChecklist.mockResolvedValueOnce(initial).mockImplementation(() => new Promise(() => {}));
+  const time = "2026-03-20T14:10:00Z";
+  api.saveMtsChecklist.mockImplementation(async (_, body) => ({
+    revision: "saved", checklist: { ...body, expected_observations_at: time },
+  }));
+  const permissions = ["can_record_mts_checklist"];
+  const { rerender } = render(<MTSChecklist c={patient} permissions={permissions} />);
+  const cardiac = await screen.findByLabelText("Cardiac pain · Present");
+  cardiac.focus();
+  fireEvent.click(cardiac);
+  fireEvent.click(screen.getByText("Save"));
+  await screen.findByText("Observations saved");
+  rerender(<MTSChecklist c={{ ...patient, workflow_state: {
+    mts_checklist_revision: "saved", latest_triage_updates_at: time,
+  } }} permissions={permissions} />);
+  expect(api.mtsChecklist).toHaveBeenCalledOnce();
+  expect(screen.getByLabelText("Cardiac pain · Present")).toBe(cardiac);
+  expect(document.activeElement).toBe(cardiac);
+  expect(screen.queryByText("Loading flowchart checklist…")).toBeNull();
+});
+
+it("offers the newly saved vital as the recorded reading without reloading the checklist", async () => {
+  const initial = checklistResponse("a");
+  initial.catalog = { ...initial.catalog, model_measurement_fields: ["heartrate"] };
+  initial.checklist = {
+    flowchart_id: "chest_pain", flowchart_confirmed: true,
+    observations: { heartrate: { state: "source_recorded", value: 88 } }, notes: "",
+  };
+  api.mtsChecklist.mockResolvedValue(initial);
+  api.saveMtsChecklist.mockImplementation(async (_, body) => ({
+    revision: "saved", checklist: { ...body, reassessed_measurements: [] },
+  }));
+  render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
+  fireEvent.click(await screen.findByLabelText("Heart rate · Record reading"));
+  fireEvent.change(screen.getByLabelText("Heart rate measurement"), { target: { value: "97" } });
+  fireEvent.click(screen.getByText("Save"));
+  await screen.findByText("Observations saved");
+  fireEvent.click(screen.getByLabelText("Heart rate · Use recorded reading"));
+  fireEvent.click(screen.getByText("Save"));
+  await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledTimes(2));
+  expect(api.mtsChecklist).toHaveBeenCalledOnce();
+  expect(api.saveMtsChecklist.mock.calls[1][1].observations.heartrate).toMatchObject({
+    state: "recorded", value: 97,
+  });
+  expect(api.saveMtsChecklist.mock.calls[1][1].reassessed_measurements).toEqual([]);
+});
+
 it("reopens the checklist after a temporary read failure", async () => {
   api.mtsChecklist.mockRejectedValueOnce(new Error("Checklist unavailable"));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);

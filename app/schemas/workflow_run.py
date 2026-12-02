@@ -16,7 +16,7 @@ retained (it is not sensitive) so future/archived datasets cannot collide.
 """
 from __future__ import annotations
 
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -29,6 +29,15 @@ def make_case_uid(source_dataset: Optional[str], stay_id: Any) -> str:
     return pseudonymous_case_uid(source_dataset, stay_id)
 
 
+def case_intake_scope(case: dict) -> Literal["preview", "unclassified"] | None:
+    """Keep practice cases out of training, including older entries without a scope."""
+    if (case.get("audit_metadata") or {}).get("intake_scope") == "preview":
+        return "preview"
+    if case.get("record_origin") == "staff_entered":
+        return "unclassified"
+    return None
+
+
 class WorkflowRunRecord(BaseModel):
     """A single persisted workflow run."""
     model_config = {"protected_namespaces": ()}
@@ -38,6 +47,7 @@ class WorkflowRunRecord(BaseModel):
     case_uid: str
     source_dataset: Optional[str] = None
     stay_id: Optional[int] = None
+    intake_scope: Literal["preview", "unclassified"] | None = None
 
     # Triage-time input snapshot (what the workflow saw).
     input_snapshot: Dict[str, Any] = Field(default_factory=dict)

@@ -84,7 +84,10 @@ def register_case(submission_id: str, inputs: dict, actor: dict) -> dict:
         display_ref = f"ENT-{case_uid.rsplit('~', 1)[-1][:12].upper()}"
         submitted_at = datetime.now(timezone.utc).isoformat()
         arrival_time = inputs.get("arrival_time") or submitted_at
-        clinical = {key: value for key, value in inputs.items() if key != "arrival_time"}
+        encounter = {"stay_id": internal_id, "subject_id": internal_id, "intime": arrival_time}
+        if inputs.get("gender") is not None:
+            encounter["gender"] = inputs["gender"]
+        clinical = {key: value for key, value in inputs.items() if key not in {"arrival_time", "gender"}}
         if clinical.get("pain") is not None:
             clinical["pain"] = str(clinical["pain"])
         payload = {
@@ -96,7 +99,7 @@ def register_case(submission_id: str, inputs: dict, actor: dict) -> dict:
             "stay_number": display_ref,
             "stay_id": internal_id,
             "subject_id": internal_id,
-            "edstay": {"stay_id": internal_id, "subject_id": internal_id, "intime": arrival_time},
+            "edstay": encounter,
             "triage": {"stay_id": internal_id, "subject_id": internal_id, **clinical},
             "audit_metadata": {"submitted_at_utc": submitted_at, **actor,
                                "observation_provenance": {

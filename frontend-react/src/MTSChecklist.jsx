@@ -135,8 +135,14 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   const [autoSavePending, setAutoSavePending] = useState(false);
   const [editingMeasurement, setEditingMeasurement] = useState(false);
   const loadedUid = useRef(null);
-  const saving = useRef(false);
+  const saving = useRef(null);
+  const editVersion = useRef(0);
+  const draft = useRef(null);
+  draft.current = { form, dirty };
+  const savedCallback = useRef(onSaved);
+  savedCallback.current = onSaved;
   const [reload, setReload] = useState(0);
+  const previousReload = useRef(reload);
   const [confirmation, setConfirmation] = useState(null);
   const [measurementText, setMeasurementText] = useState({});
   const uid = c?.case_uid;
@@ -153,25 +159,45 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     && !invalidObservation && (form.flowchart_id === data.proposal.flowchart_id || form.selection_reason.trim()));
   const save = useCallback(async (reassess = true) => {
     if (!canSave || saving.current) return false;
-    saving.current = true;
+    const request = { version: editVersion.current, measurementEdits: new Set() };
+    saving.current = request;
     setBusy(true); setError(""); setSaved(false);
     try {
       const allowed = new Set([...chart.measurement_fields, ...chart.rules.map(r => r.id)]);
       const submitted = { ...form, observations: Object.fromEntries(Object.entries(form.observations).filter(([k]) => allowed.has(k))) };
       const result = await api.saveMtsChecklist(uid, submitted);
+      if (loadedUid.current !== uid) return false;
+      const acknowledged = { ...result.checklist, expected_revision: result.revision };
+      setData(current => {
+        const source = { ...current.sourceObservations };
+        for (const id of current.catalog.model_measurement_fields || []) {
+          const observation = acknowledged.observations[id];
+          if (observation?.state === "assessed") source[id] = { ...observation, state: "recorded", note: "" };
+          if (observation?.state === "unavailable") delete source[id];
+        }
+        return { ...current, sourceObservations: source };
+      });
+      if (editVersion.current !== request.version) {
+        setForm(current => ({
+          ...current, expected_revision: acknowledged.expected_revision,
+          expected_observations_at: acknowledged.expected_observations_at,
+          reassessed_measurements: (current.reassessed_measurements || []).filter(id =>
+            request.measurementEdits.has(id) || !submitted.reassessed_measurements?.includes(id)),
+        }));
+        return false;
+      }
       setDirty(false); setAutoSavePending(false); setError("");
-      setForm({ ...result.checklist, expected_revision: result.revision }); setSaved(result);
-      setMeasurementText({});
-      if (result.status !== "unchanged" || result.assessment_required) onSaved?.(uid, result, reassess);
+      setForm(acknowledged); setSaved(result);
+      if (result.status !== "unchanged" || result.assessment_required) savedCallback.current?.(uid, result, reassess);
       return true;
     } catch (e) {
       setError(typeof e.detail === "string" ? e.detail : e.message);
       return false;
     } finally {
-      saving.current = false;
+      saving.current = null;
       setBusy(false);
     }
-  }, [canSave, chart, form, onSaved, uid]);
+  }, [canSave, chart, form, uid]);
   useImperativeHandle(checklistActions, () => ({ save }));
   useEffect(() => {
     if (!autoSavePending || !canSave || busy || editingMeasurement || confirmation || pauseAutoSave || error) return;
@@ -188,23 +214,42 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   }, [dirty]);
   useEffect(() => {
     let active = true;
-    if (dirty && loadedUid.current === uid) {
+    const reset = loadedUid.current !== uid || previousReload.current !== reload;
+    previousReload.current = reload;
+    const conflict = () => setError("Recorded observations changed while you were editing. Reload before saving.");
+    const olderThanDraft = (time, current) => {
+      const latest = Date.parse(current?.expected_observations_at || "");
+      const incoming = Date.parse(time || "");
+      return Number.isFinite(latest) && (!Number.isFinite(incoming) || incoming < latest);
+    };
+    if (!reset && draft.current.form) {
+      const { form: current, dirty: hasEdits } = draft.current;
       const state = c?.workflow_state;
-      const incomingAt = Date.parse(state?.latest_triage_updates_at || "");
-      const draftAt = Date.parse(form?.expected_observations_at || "");
-      const isAcknowledgement = state?.mts_checklist_revision === form?.expected_revision
-        && state?.latest_triage_updates_at === form?.expected_observations_at;
-      if (!isAcknowledgement && (!Number.isFinite(draftAt) || incomingAt >= draftAt)) {
-        setError("Recorded observations changed while you were editing. Reload before saving.");
-      }
-      return () => { active = false; };
+      if (olderThanDraft(state?.latest_triage_updates_at, current) || saving.current) return;
+      const sameRevision = (state?.mts_checklist_revision ?? null) === (current.expected_revision ?? null)
+        && (state?.latest_triage_updates_at ?? null) === (current.expected_observations_at ?? null);
+      if (sameRevision) return;
+      if (hasEdits) { conflict(); return; }
     }
-    loadedUid.current = uid;
-    setDirty(false); setAutoSavePending(false); setEditingMeasurement(false);
-    setData(null); setForm(null); setError(""); setSaved(false); setMeasurementText({});
+    if (reset) {
+      loadedUid.current = uid;
+      setDirty(false); setAutoSavePending(false); setEditingMeasurement(false);
+      setData(null); setForm(null); setError(""); setSaved(false); setMeasurementText({});
+    }
     if (!uid) return () => { active = false; };
     api.mtsChecklist(uid).then(d => {
       if (!active) return;
+      if (!reset && draft.current.form) {
+        const { form: current, dirty: hasEdits } = draft.current;
+        if (olderThanDraft(d.observations_at, current)) return;
+        const sameRevision = (d.revision ?? null) === (current.expected_revision ?? null)
+          && (d.observations_at ?? null) === (current.expected_observations_at ?? null);
+        // Acknowledge this editor's save without replacing its controls or newer draft.
+        if (sameRevision) return;
+        if (saving.current) return;
+        if (hasEdits) { conflict(); return; }
+        setSaved(false); setMeasurementText({});
+      }
       const source = {};
       const sourceTriage = d.recorded_triage || d.source_triage || c.triage || {};
       for (const [k, raw] of Object.entries(sourceTriage)) {
@@ -233,10 +278,13 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   </section>;
   if (!data || !form) return <div style={{ marginTop: 18 }}><Spinner /> Loading flowchart checklist…</div>;
   const editForm = (update, autoSave = false) => {
+    editVersion.current += 1;
     setDirty(true); setSaved(false); setForm(update);
     if (autoSave) setAutoSavePending(true);
   };
-  const setObservation = (key, value) => { editForm(f => ({ ...f, observations: { ...f.observations, [key]: value },
+  const setObservation = (key, value) => {
+    if (key in data.catalog.measurements) saving.current?.measurementEdits.add(key);
+    editForm(f => ({ ...f, observations: { ...f.observations, [key]: value },
     reassessed_measurements: value.state === "assessed" && key in data.catalog.measurements
       ? [...new Set([...(f.reassessed_measurements || []), key])]
       : (f.reassessed_measurements || []).filter(field => field !== key) }), true); };
@@ -266,7 +314,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   const modelFields = data.catalog.model_measurement_fields || chart?.measurement_fields;
   const modelMeasurements = (chart?.measurement_fields || []).filter(key => modelFields.includes(key));
   const contextMeasurements = (chart?.measurement_fields || []).filter(key => !modelFields.includes(key));
-  const disabled = !canEdit || busy;
+  const disabled = !canEdit;
   const renderFinding = rule => {
     const observation = form.observations[rule.id] || unknown();
     const label = {
@@ -377,9 +425,12 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
         {recorded && observation.value == null && <small style={{ color: T.slate }}>Recorded: {displayReading(recorded.value)} {unit}</small>}
         {Number.isFinite(observation.value) && <button type="button" aria-label={`Repeat ${definition.label}`}
           aria-pressed={repeat} disabled={disabled} style={{ ...control, fontSize: 12, marginLeft: 4 }}
-          onClick={() => editForm(f => ({ ...f, reassessed_measurements: repeat
-            ? (f.reassessed_measurements || []).filter(field => field !== key)
-            : [...new Set([...(f.reassessed_measurements || []), key])] }), true)}>Repeat reading{repeat && " ✓"}</button>}
+          onClick={() => {
+            saving.current?.measurementEdits.add(key);
+            editForm(f => ({ ...f, reassessed_measurements: repeat
+              ? (f.reassessed_measurements || []).filter(field => field !== key)
+              : [...new Set([...(f.reassessed_measurements || []), key])] }), true);
+          }}>Repeat reading{repeat && " ✓"}</button>}
       </div>}
       {!boolean && ["source_recorded", "recorded"].includes(observation.state) && <div style={{ marginTop: 4, fontSize: 12, color: T.slate }}>
         Recorded: {displayReading(observation.value)} {unit}
@@ -411,7 +462,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     </>}
     {chart && <>
       <div style={{ margin: "8px 0" }}><button type="button" aria-label="Confirm selected flowchart for this presentation"
-        aria-pressed={form.flowchart_confirmed} disabled={disabled}
+        aria-pressed={form.flowchart_confirmed} disabled={disabled || busy}
         style={{ ...control, minHeight: 34, fontWeight: 600, fontSize: 12, cursor: disabled ? "default" : "pointer",
           background: form.flowchart_confirmed ? T.green700 : T.surface, color: form.flowchart_confirmed ? "#fff" : T.ink }}
         onClick={() => editForm(f => ({ ...f, flowchart_confirmed: !f.flowchart_confirmed }))}>

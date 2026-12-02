@@ -1,20 +1,28 @@
 """Case registration and the pinned model's input choices."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import logging
 import sqlite3
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 from app.agents.ml_prediction_agent import load_uhl_serving_bundle
-from app.api.auth_dependencies import requires
+from app.api.auth_dependencies import get_auth_context, requires
 from app.api.safe_dto import safe_clinical_case_view
-from app.security.authz import PERM_RECORD_MTS_CHECKLIST, PERM_VIEW_CLINICAL_CONTENT
-from app.security.identity import AuthContext, ROLE_TRIAGE_NURSE
-from app.storage.entered_cases import IntakeConflict, register_case
+from app.config import settings
+from app.security.access_audit import record_access
+from app.security.authz import PERM_RECORD_MTS_CHECKLIST, PERM_VIEW_CLINICAL_CONTENT, has_permission
+from app.security.identity import (
+    AuthContext, AzureTrustedHeaderProvider, ROLE_SECURITY_ADMIN, ROLE_TRIAGE_NURSE,
+    credentialed_mimic_active_or_requested,
+)
+from app.security.redaction import pseudonymous_case_uid
+from app.storage.entered_cases import IntakeConflict, entered_case_storage_available, register_case
 from app.storage.supporting_files import supporting_file_handoff_available
 from ml_training.uhl_synthetic.serving import (
     UHL_PRESENTING_COMPLAINTS, resolve_uhl_presenting_complaint, uhl_complaint_input,
@@ -32,6 +40,7 @@ class CaseIntakeBody(BaseModel):
     model_complaint_category: str | None = Field(default=None, max_length=90)
     arrival_time: AwareDatetime | None = None
     age: StrictInt = Field(ge=0, le=130)
+    gender: Literal["M", "F", "N/A"] | None = None
     heartrate: StrictFloat | None = Field(default=None, ge=10, le=350)
     resprate: StrictFloat | None = Field(default=None, ge=2, le=120)
     o2sat: StrictFloat | None = Field(default=None, ge=20, le=100)
@@ -52,10 +61,33 @@ class CaseIntakeBody(BaseModel):
         return self
 
 
-def case_entry_available(ctx: AuthContext, request: Request) -> bool:
-    return ROLE_TRIAGE_NURSE in ctx.roles and supporting_file_handoff_available(
-        ctx, request.client.host if request.client else None,
-    )
+def _case_entry_context(ctx: AuthContext, request: Request | None) -> AuthContext | None:
+    if (not ctx.authenticated or not entered_case_storage_available()
+            or credentialed_mimic_active_or_requested()
+            or not has_permission(ctx, PERM_RECORD_MTS_CHECKLIST)):
+        return None
+
+    role = next((role for role in (ROLE_TRIAGE_NURSE, ROLE_SECURITY_ADMIN) if role in ctx.roles), None)
+    if role is None or (role == ROLE_SECURITY_ADMIN and not ctx.is_demo_stub):
+        return None
+    client_host = request.client.host if request and request.client else None
+    if supporting_file_handoff_available(ctx, client_host):
+        return replace(ctx, roles=[role])
+
+    # Keep the existing preview workspace selection, but validate a separate,
+    # platform-authenticated subject for this write. A role selection is never
+    # evidence of the user's identity or an assignment to a hospital role.
+    if (not ctx.is_demo_stub or request is None or not settings.uses_demo_cohort
+            or request.headers.get("x-demo-role") != role):
+        return None
+    principal = AzureTrustedHeaderProvider().get_context(dict(request.headers), hosted_preview=True)
+    if not principal.authenticated:
+        return None
+    return AuthContext(authenticated=True, user_id=principal.user_id, roles=[role], source="azure_preview_entra")
+
+
+def case_entry_available(ctx: AuthContext, request: Request | None) -> bool:
+    return _case_entry_context(ctx, request) is not None
 
 
 @router.get("/case-intake/options")
@@ -70,19 +102,33 @@ def intake_options(request: Request, response: Response,
     except Exception as exc:
         logger.warning("Intake model options unavailable (%s)", type(exc).__name__)
         categories, age_support = [], None
+    can_register = case_entry_available(ctx, request)
     return {"complaint_categories": categories, "fitted_age_support": age_support,
-            "can_register": case_entry_available(ctx, request)}
+            "can_register": can_register, "intake_scope": "preview" if can_register else None}
+
+
+def _require_case_entry(request: Request, ctx: AuthContext = Depends(get_auth_context)) -> AuthContext:
+    actor_context = _case_entry_context(ctx, request)
+    if actor_context is None:
+        record_access("create_case", "DENIED", ctx, page=request.url.path, detail="intake_unavailable")
+        if not ctx.authenticated:
+            raise HTTPException(401, "Authentication required.", headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(403, "Case entry is unavailable in this session.")
+    if actor_context.source == "azure_preview_entra":
+        actor_context = replace(actor_context, user_id=pseudonymous_case_uid("edtriage-preview-actor", actor_context.user_id))
+    record_access("create_case", "ALLOWED", actor_context, page=request.url.path, detail="preview_intake")
+    return actor_context
 
 
 @router.post("/case-intake/cases", status_code=201)
-def create_case(body: CaseIntakeBody, request: Request, response: Response,
-                ctx: AuthContext = Depends(requires(PERM_RECORD_MTS_CHECKLIST, "create_case"))):
-    if not case_entry_available(ctx, request):
-        raise HTTPException(403, "Case entry requires an authorised Triage Nurse workspace.")
+def create_case(body: CaseIntakeBody, response: Response, actor_context: AuthContext = Depends(_require_case_entry)):
     inputs = body.model_dump(mode="json", exclude={"submission_id"}, exclude_none=True)
     inputs["temperature_unit"] = "C"
-    actor = {"actor_user_id": ctx.user_id, "actor_display_name": ctx.display_name,
-             "actor_role": ROLE_TRIAGE_NURSE, "actor_identity_verified": not ctx.is_demo_stub}
+    actor = {
+        "actor_user_id": actor_context.user_id, "actor_display_name": actor_context.display_name,
+        "actor_role": actor_context.roles[0], "actor_identity_verified": not actor_context.is_demo_stub,
+        "intake_scope": "preview",
+    }
     try:
         case = register_case(str(body.submission_id), inputs, actor)
     except IntakeConflict as exc:

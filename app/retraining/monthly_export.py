@@ -171,6 +171,8 @@ def _load_source_records(
         return runs, reviews, states + current_states
 
     from app.security.local_paths import credentialed_artifact_path
+    from app.schemas.workflow_run import case_intake_scope
+    from app.storage.entered_cases import get_entered_case
     from app.storage.human_review_repository import read_human_reviews
     from app.storage.workflow_run_repository import read_workflow_runs
     from app.storage.jsonl_io import iter_jsonl_dicts
@@ -183,8 +185,24 @@ def _load_source_records(
         settings.processed_dir / "human_reviews.jsonl",
         purpose="monthly retraining clinician-review read",
     )
+    runs = _safe_records(read_workflow_runs(run_path, strict=True))
+    # Older audit rows lack a captured intake scope. Look up only the distinct
+    # case IDs of otherwise relevant rows in this month. A match with no
+    # explicit scope is an unclassified entered case, never a clinical label.
+    start_local, end_local = _month_bounds(reporting_month)
+    scopes = {}
+    for run in runs:
+        uid = run.get("case_uid")
+        stamp = _parse_timestamp(run.get("timestamp_utc"))
+        if (run.get("intake_scope") or not uid or run.get("source_dataset") != DATASET_SOURCE
+                or not stamp or not start_local <= stamp.astimezone(DUBLIN) < end_local):
+            continue
+        if uid not in scopes:
+            scopes[uid] = case_intake_scope(get_entered_case(uid) or {})
+        if scopes[uid] is not None:
+            run["intake_scope"] = scopes[uid]
     return (
-        _safe_records(read_workflow_runs(run_path, strict=True)),
+        runs,
         _safe_records(read_human_reviews(review_path, strict=True)),
         _safe_records(iter_jsonl_dicts(credentialed_artifact_path(
             settings.processed_dir / "case_workflow_state.jsonl",
@@ -226,12 +244,16 @@ def build_export_dataset(
     start_local, end_local = _month_bounds(reporting_month)
     duplicate_run_ids = 0
     runs_by_id: dict[str, dict[str, Any]] = {}
+    intake_scope_by_case = {}
     for raw in workflow_runs:
         run = _as_dict(raw)
         run_id = str(run.get("workflow_run_id") or "").strip()
         stamp = _parse_timestamp(run.get("timestamp_utc"))
         if not run_id or stamp is None:
             continue
+        scope, case_uid = run.get("intake_scope"), run.get("case_uid")
+        if case_uid and scope in {"preview", "unclassified"} and intake_scope_by_case.get(case_uid) != "preview":
+            intake_scope_by_case[case_uid] = scope
         local = stamp.astimezone(DUBLIN)
         if not (start_local <= local < end_local):
             continue
@@ -257,6 +279,11 @@ def build_export_dataset(
     for run_id, run in sorted(
         runs_by_id.items(), key=lambda item: str(item[1].get("timestamp_utc") or "")
     ):
+        intake_scope = intake_scope_by_case.get(run.get("case_uid"))
+        if intake_scope:
+            reason = "practice_case" if intake_scope == "preview" else "unclassified_entered_case"
+            excluded[reason] += 1
+            continue
         linked = reviews_by_run.get(run_id) or []
         if not linked:
             excluded["no_linked_review"] += 1

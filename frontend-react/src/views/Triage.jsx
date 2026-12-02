@@ -634,7 +634,9 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   const loadDetail = (uid, fallback = sel) => {
     const version = ++detailRequest.current;
     const current = () => mounted.current && selectedUidRef.current === uid && detailRequest.current === version;
-    return api.getCase(uid).then((d) => { if (current()) setDetail(d); }).catch(() => { if (current()) setDetail(fallback); });
+    return api.getCase(uid).then((d) => { if (current()) setDetail(d); }).catch(() => {
+      if (current()) setDetail(previous => previous?.case_uid === uid ? previous : fallback);
+    });
   };
   const requestAssessment = (uid, supersede = false, forceNewRun = false) => {
     if (!canRunAssessment || (!supersede && assessmentRequests.current[uid]?.state === "loading")) return;

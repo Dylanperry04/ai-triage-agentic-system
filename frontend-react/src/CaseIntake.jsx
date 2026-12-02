@@ -9,6 +9,16 @@ const fieldStyle = {
   border: `1px solid ${T.border}`, font: "inherit", background: T.surface, color: T.ink,
 };
 const labelStyle = { display: "grid", gap: 5, fontSize: 13, fontWeight: 600, color: T.ink };
+const choiceField = { minWidth: 0, border: "1px solid " + T.borderSoft, borderRadius: 10, padding: "8px 12px 12px", margin: 0 };
+const choiceLegend = { padding: "0 5px", fontWeight: 750, fontSize: 13 };
+const choiceRow = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 };
+const choiceButton = (selected) => ({
+  display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7,
+  minHeight: 40, padding: "8px 12px", borderRadius: 8, cursor: "pointer", font: "inherit",
+  fontSize: 13, fontWeight: 700, border: "1px solid " + (selected ? T.green700 : T.border),
+  color: selected ? T.green900 : T.slate, background: selected ? T.green50 : T.surface,
+});
+const sexOptions = [["M", "Male"], ["F", "Female"], ["N/A", "N/A"]];
 const measurements = [
   ["heartrate", "Heart rate (bpm)", 10, 350],
   ["resprate", "Respiratory rate (/min)", 2, 120],
@@ -30,20 +40,14 @@ function localArrivalParts(date = new Date()) {
 function ArrivalTimeField({ arrival, setArrival, disabled }) {
   const manual = Boolean(arrival);
   const today = localArrivalParts().date;
-  const buttonStyle = (selected) => ({
-    display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7,
-    minHeight: 40, padding: "8px 12px", borderRadius: 8, cursor: "pointer", font: "inherit",
-    fontSize: 13, fontWeight: 700, border: "1px solid " + (selected ? T.green700 : T.border),
-    color: selected ? T.green900 : T.slate, background: selected ? T.green50 : T.surface,
-  });
   return (
-    <fieldset disabled={disabled} style={{ minWidth: 0, border: "1px solid " + T.borderSoft, borderRadius: 10, padding: "8px 12px 12px", margin: 0 }}>
-      <legend style={{ padding: "0 5px", fontWeight: 750, fontSize: 13 }}>Arrival</legend>
-      <div role="group" aria-label="Arrival time choice" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
-        <button type="button" aria-pressed={!manual} onClick={() => setArrival(null)} style={buttonStyle(!manual)}>
+    <fieldset disabled={disabled} style={choiceField}>
+      <legend style={choiceLegend}>Arrival</legend>
+      <div role="group" aria-label="Arrival time choice" style={choiceRow}>
+        <button type="button" aria-pressed={!manual} onClick={() => setArrival(null)} style={choiceButton(!manual)}>
           <Clock3 size={16} aria-hidden="true" /> Now
         </button>
-        <button type="button" aria-pressed={manual} onClick={() => setArrival((current) => current || localArrivalParts())} style={buttonStyle(manual)}>
+        <button type="button" aria-pressed={manual} onClick={() => setArrival((current) => current || localArrivalParts())} style={choiceButton(manual)}>
           <CalendarDays size={16} aria-hidden="true" /> Enter date and time
         </button>
         {!manual && <span style={{ fontSize: 12, marginInlineStart: 2, color: T.slate }}>Time of registration</span>}
@@ -115,6 +119,7 @@ export default function CaseIntake({ onClose, onCreated }) {
   const [error, setError] = useState("");
   const inFlight = useRef(false);
   const submissionId = useRef(null);
+  const canRegister = options?.can_register !== false;
   const set = (key, value) => {
     setValues((current) => ({ ...current, [key]: value,
       ...(key === "chiefcomplaint" ? { model_complaint_category: "" } : {}) }));
@@ -122,7 +127,7 @@ export default function CaseIntake({ onClose, onCreated }) {
 
   const submit = async (event) => {
     event.preventDefault();
-    if (inFlight.current) return;
+    if (inFlight.current || !canRegister) return;
     if (!values.chiefcomplaint?.trim() || values.age === undefined || values.age === "") {
       setError("Enter a presenting complaint and age.");
       return;
@@ -138,6 +143,7 @@ export default function CaseIntake({ onClose, onCreated }) {
         age: Number(values.age),
       };
       if (values.model_complaint_category) body.model_complaint_category = values.model_complaint_category;
+      if (values.gender) body.gender = values.gender;
       if (arrival) {
         const selected = new Date(arrival.date + "T" + arrival.time);
         const local = localArrivalParts(selected);
@@ -160,11 +166,10 @@ export default function CaseIntake({ onClose, onCreated }) {
     }
   };
 
-  const canRegister = options?.can_register !== false;
   return (
     <Modal title="New case" onClose={() => { if (!inFlight.current) onClose(); }} width={720}>
       <form onSubmit={submit} style={{ display: "grid", gap: 13 }}>
-        {!canRegister && <ErrorNote>Case entry requires an authorised Triage Nurse workspace.</ErrorNote>}
+        <p style={{ margin: 0, fontSize: 13, color: T.slate }}>Use fictional case details.</p>
         {error && <ErrorNote>{error}</ErrorNote>}
         <label style={labelStyle}>
           Presenting complaint
@@ -179,8 +184,17 @@ export default function CaseIntake({ onClose, onCreated }) {
             <input type="number" min={0} max={130} step={1} required value={values.age ?? ""}
                    onChange={(event) => set("age", event.target.value)} style={fieldStyle} />
           </label>
-          <ArrivalTimeField arrival={arrival} setArrival={setArrival} disabled={busy} />
+          <fieldset disabled={busy || !canRegister} style={choiceField}>
+            <legend style={choiceLegend}>Gender</legend>
+            <div style={choiceRow}>
+              {sexOptions.map(([value, label]) => (
+                <button key={value} type="button" aria-pressed={values.gender === value}
+                  onClick={() => set("gender", value)} style={choiceButton(values.gender === value)}>{label}</button>
+              ))}
+            </div>
+          </fieldset>
         </div>
+        <ArrivalTimeField arrival={arrival} setArrival={setArrival} disabled={busy} />
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(157px, 1fr))", gap: 12 }}>
           {measurements.map(([key, label, min, max]) => (
             <label key={key} style={labelStyle}>

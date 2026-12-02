@@ -144,6 +144,59 @@ def test_monthly_dataset_uses_exact_runs_labels_and_dublin_boundaries():
     }
 
 
+def test_preview_intake_cannot_enter_either_retraining_export():
+    stamp = "2026-08-15T10:00:00+00:00"
+    preview = {**_run("preview", stamp, "practice~same-case"), "intake_scope": "preview"}
+    older_run = _run("older", stamp, preview["case_uid"])
+    prior_month = {**_run("prior-month", "2026-07-14T10:00:00+00:00", "practice~other-case"),
+                   "intake_scope": "preview"}
+    repeated = _run("repeated", stamp, prior_month["case_uid"])
+    cohort = _run("cohort", stamp)
+    reviews = [_review(run, "ACCEPTED_AS_PRESENTED", "triage_nurse")
+               for run in (preview, older_run, repeated, cohort)]
+    states = applied_review_states(reviews)
+    # A legacy sibling or duplicate audit row cannot remove the restriction.
+    unlabeled_duplicate = {**preview, "intake_scope": None}
+    runs = [preview, older_run, cohort, unlabeled_duplicate, prior_month, repeated]
+    rows, counts = monthly_export.build_export_dataset("2026-08", runs, reviews, states)
+    assert [row["workflow_run_id"] for row in rows] == ["cohort"]
+    assert counts["exclusion_reasons"] == {"practice_case": 3}
+
+    manifest, csv_content = monthly_export.build_current_month_demo_preview(
+        now=datetime(2026, 8, 29, tzinfo=timezone.utc),
+        workflow_runs=runs, human_reviews=reviews, workflow_states=states,
+    )
+    assert manifest["eligible_cases"] == 1
+    assert b"practice~same-case" not in csv_content
+    assert manifest["automatic_training_triggered"] is False
+
+
+def test_legacy_entered_case_is_unclassified_during_monthly_export(monkeypatch, tmp_path):
+    from app.config import settings
+    from app.schemas.workflow_run import WorkflowRunRecord
+    from app.storage.entered_cases import register_case
+    from app.storage.workflow_run_repository import append_workflow_run
+
+    monkeypatch.setattr(settings, "processed_dir", tmp_path)
+    for mode in ("PATIENT_DATA_MODE", "REAL_PATIENT_DATA", "LOCAL_CREDENTIALED_RESEARCH"):
+        monkeypatch.setenv(mode, "false")
+    entered = register_case("legacy-record", {"age": 46}, {"actor_user_id": "tester"})
+    timestamp = "2026-08-15T10:00:00+00:00"
+    legacy = _run("legacy", timestamp, entered["case_uid"])
+    cohort = _run("cohort", timestamp)
+    for run in (legacy, cohort):
+        append_workflow_run(tmp_path / "workflow_runs.jsonl", WorkflowRunRecord(**run))
+
+    runs, _, _ = monthly_export._load_source_records("2026-08")
+    assert {run["workflow_run_id"]: run["intake_scope"] for run in runs} == {
+        "legacy": "unclassified", "cohort": None,
+    }
+    reviews = [_review(run, "ACCEPTED_AS_PRESENTED", "triage_nurse") for run in runs]
+    rows, counts = monthly_export.build_export_dataset("2026-08", runs, reviews, applied_review_states(reviews))
+    assert [row["workflow_run_id"] for row in rows] == ["cohort"]
+    assert counts["exclusion_reasons"] == {"unclassified_entered_case": 1}
+
+
 def test_ed_doctor_final_escalation_is_eligible_only_after_resolution():
     run = _run("doctor-final", "2026-08-10T09:00:00+00:00")
     requested = _review(run, "ESCALATION_REQUIRED", "triage_nurse")

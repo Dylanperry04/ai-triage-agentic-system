@@ -125,9 +125,9 @@ class AzureTrustedHeaderProvider:
     SECURITY PRECONDITION: this is only safe when the app is genuinely behind
     trusted auth that STRIPS and re-sets these headers. If the app is exposed
     without that proxy, arbitrary callers could forge X-MS-* headers. Therefore
-    this provider is trusted ONLY when `TRUSTED_AUTH_PROXY=true` is set (which the
-    deployment sets only when the platform auth is actually in front of the app).
-    Otherwise it returns an unauthenticated context.
+    the regular identity provider requires `TRUSTED_AUTH_PROXY=true`. The
+    separate registration preview can explicitly opt into App Service's own
+    authenticated Entra principal under its narrower deployment guard.
     """
     PRINCIPAL_HEADER = "X-MS-CLIENT-PRINCIPAL"
     NAME_HEADER = "X-MS-CLIENT-PRINCIPAL-NAME"
@@ -136,10 +136,11 @@ class AzureTrustedHeaderProvider:
     def __init__(self, group_role_map: Optional[dict] = None):
         self.group_role_map = DEFAULT_GROUP_ROLE_MAP if group_role_map is None else group_role_map
 
-    def get_context(self, request_headers: Optional[dict] = None) -> AuthContext:
+    def get_context(self, request_headers: Optional[dict] = None, *, hosted_preview: bool = False) -> AuthContext:
         headers = {k.lower(): v for k, v in (request_headers or {}).items()}
 
-        if os.environ.get("TRUSTED_AUTH_PROXY", "").lower() != "true":
+        trusted = hosted_preview_intake_enabled() if hosted_preview else _env_true("TRUSTED_AUTH_PROXY")
+        if not trusted:
             # We are not behind a trusted proxy: do NOT trust incoming X-MS-* headers.
             return AuthContext(authenticated=False, source="azure_header_untrusted")
 
@@ -170,8 +171,16 @@ class AzureTrustedHeaderProvider:
                     return c.get("val")
             return None
 
+        if hosted_preview:
+            idp = headers.get("x-ms-client-principal-idp")
+            if (principal.get("auth_typ") != "aad" or (idp is not None and idp != "aad")
+                    or _claim("idtyp", "http://schemas.microsoft.com/identity/claims/idtyp") == "app"):
+                return AuthContext(authenticated=False, source="azure_preview_requires_entra_user")
+
         user_id = (headers.get(self.ID_HEADER.lower())
                    or _claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier", "oid", "sub"))
+        if hosted_preview:
+            user_id = _claim("http://schemas.microsoft.com/identity/claims/objectidentifier", "oid") or user_id
         email = _claim("emails", "email",
                        "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")
         name = (headers.get(self.NAME_HEADER.lower())
@@ -317,6 +326,18 @@ def demo_role_switcher_allowed() -> bool:
     if azure_supervisor_demo_mode():
         return True
     return auth_provider == "demo"
+
+
+def hosted_preview_intake_enabled() -> bool:
+    """Only EDTRIAGE's opt-in role-selection workspace trusts preview principals."""
+    return (
+        os.environ.get("WEBSITE_SITE_NAME", "").lower() == "edtriage"
+        and _env_true("WEBSITE_AUTH_ENABLED")
+        and _env_true("ALTER_HOSTED_PREVIEW_INTAKE")
+        and demo_role_switcher_allowed()
+        and not _env_true("ALLOW_FULL_MIMIC_IN_AZURE_DEMO")
+        and not _env_true("REAL_MIMIC_DEMO_ACKNOWLEDGED")
+    )
 
 
 def _sanitised_demo_display_name(raw: str | None) -> str | None:
