@@ -23,7 +23,7 @@ vi.mock("../api.js", () => ({
 }));
 
 import ReviewQueue from "../views/ReviewQueue.jsx";
-import { api, saveDownload } from "../api.js";
+import { api, decisions, saveDownload } from "../api.js";
 
 const CASE = {
   case_uid: "demo-case-0001",
@@ -74,6 +74,17 @@ describe("ReviewQueue disposition gating mirrors backend _CASE_CLOSE_ROLES", () 
     fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
     expect(await screen.findByText("Discharge patient")).toBeTruthy();
     expect(screen.getByText("Close case (admitted)")).toBeTruthy();
+  });
+
+  it("requests named results against the consultant's exact saved assessment", async () => {
+    renderQueue("ed_doctor");
+    fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Request more info" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Blood test results" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send information request" }));
+    await waitFor(() => expect(decisions.requestInfo).toHaveBeenLastCalledWith(CASE.case_uid, {
+      workflowRunId: "run-1", fields: ["Blood test results"], comment: "",
+    }));
   });
 
   it("a read-only reviewer has no final clinical disposition actions", async () => {

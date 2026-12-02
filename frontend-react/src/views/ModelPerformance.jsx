@@ -21,7 +21,7 @@ function TriageRatesByAge({ breakdown }) {
     <section aria-labelledby="triage-rates-by-age" style={{ marginTop: 16 }}>
       <h4 id="triage-rates-by-age" style={{ margin: "0 0 5px" }}>Undertriage and overtriage by age</h4>
       <p style={{ margin: "0 0 8px", fontSize: 12, color: T.slate }}>
-        Synthetic test replay · estimated reference labels · ML + vital safeguard
+        Held-out replay · generated observations · estimated reference labels · ML + vital safeguard
       </p>
       <div style={{ overflowX: "auto" }}>
         <table aria-labelledby="triage-rates-by-age" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
@@ -119,7 +119,7 @@ export default function ModelPerformance() {
           {a.serving_policy_replay.by_age?.output === "ml_safety_category" && (
             <TriageRatesByAge breakdown={a.serving_policy_replay.by_age} />
           )}
-          <p style={{ fontSize: 12 }}>These are comparisons against estimated synthetic labels. Hospital nurse references and temporal validation remain outstanding.</p>
+          <p style={{ fontSize: 12 }}>These comparisons use estimated acuity labels. Reference decisions recorded by hospital nurses and temporal validation are pending.</p>
         </> : <p>Current-policy replay unavailable: {a.serving_policy_replay_status || "not supplied"}. Historical results below must not be attributed to the running policy.</p>}
       </Card>
       <h3>Historical training policy results</h3>

@@ -74,6 +74,7 @@ SAFE_DIGEST_KEYS = {"action_payload_sha256", "action_actor_sha256",
                     "serving_sha256", "safety_sha256", "mts_execution_sha256", "hybrid_sha256", "application_revision", "input_processing_sha256"}
 _SAFE_DIGEST_RE = re.compile(r"(?=.*[a-fA-F])[a-fA-F0-9]{64}\Z")
 SAFE_UUID4_KEYS = {"record_id", "reference_id", "supersedes_record_id", "explanation_id", "mts_checklist_revision", "checklist_revision", "expected_revision", "latest_model_version"}
+SAFE_UUID4_KEYS.update({"previous_workflow_run_id", "reassessment_workflow_run_id"})
 _SAFE_UUID4_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\Z")
 
 # Workflow state is append-only evidence. Its timestamps drive overdue-vitals

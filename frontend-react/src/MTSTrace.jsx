@@ -1,26 +1,60 @@
 import React from "react";
-import { T, acuityLabel } from "./theme.js";
-import PendingDiscriminators, { mtsStatusLabel } from "./MTSChecklistStatus.jsx";
+import { T } from "./theme.js";
 
-export default function MTSTrace({ trace, checklistSummary }) {
-  if (!trace?.catalog_version) return null;
-  return <details style={{ marginTop: 12, fontSize: 12.5, lineHeight: 1.5 }}>
-    <summary style={{ cursor: "pointer", fontWeight: 700 }}>MTS decision evidence{trace.selected_flowchart ? ` · ${trace.selected_flowchart.label || trace.selected_flowchart.name}` : " · checklist pending"}</summary>
-    <p>{trace.priority != null ? `Research MTS comparison: ${acuityLabel(trace.priority)}.` : `${mtsStatusLabel(checklistSummary)}.`} Clinical validation remains outstanding.</p>
-    {!trace.assessment_complete && trace.earliest_known_match && <p>Earliest known match: {trace.executed_rules?.find(rule => rule.id === trace.earliest_known_match)?.label || trace.earliest_known_match.replaceAll("_", " ")}.</p>}
-    <PendingDiscriminators summary={checklistSummary} />
-    <p>Complaint: {trace.presenting_complaint || "Not recorded"}. Chart proposal: {trace.flowchart_proposal?.flowchart_id || "No unambiguous mapping"}. Selected chart: {trace.selected_flowchart?.label || trace.selected_flowchart?.name || "Not confirmed"}.</p>
-    {trace.selected_flowchart?.selection_reason && <p>Selection reason: {trace.selected_flowchart.selection_reason}</p>}
-    <div>Source: {trace.source?.title}, edition {trace.source?.edition}, p. {trace.selected_flowchart?.source_page || "—"}. Version: {trace.catalog_version}.</div>
-    <details><summary>Technical audit identity</summary><div style={{ color: T.slate, overflowWrap: "anywhere" }}>Catalog SHA-256: {trace.catalog_sha256}<br />Policy SHA-256: {trace.system_identity?.system_policy_sha256 || "Not recorded"}</div></details>
-    <table style={{ width: "100%", borderCollapse: "collapse", marginTop: 8 }}>
-      <caption style={{ textAlign: "left", fontWeight: 700 }}>Rules evaluated and supporting observations</caption>
-      <thead><tr><th align="left">Discriminator</th><th align="left">Priority</th><th align="left">Recorded observation</th><th align="left">Rule result</th></tr></thead>
-      <tbody>{(trace.executed_rules || []).map(r => <tr key={r.id} style={{ borderTop: `1px solid ${T.borderSoft}` }}>
-        <td>{r.label}{trace.decisive_discriminators?.includes(r.id) ? " (decisive)" : ""}</td><td>{r.priority}</td>
-        <td>{r.observation?.state?.replaceAll("_", " ")}{r.observation?.value != null ? `: ${String(r.observation.value)}` : ""}{r.observation?.note ? ` · ${r.observation.note}` : ""}{r.measurement_criterion && <div style={{ fontSize: 11, overflowWrap: "anywhere" }}>Measurement rule: {JSON.stringify(r.measurement_criterion)}</div>}</td><td>{r.outcome?.replaceAll("_", " ")}</td>
-      </tr>)}</tbody>
-    </table>
-    <details style={{ marginTop: 8 }}><summary>Complete observation snapshot and provenance</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 11 }}>{JSON.stringify({ observations: trace.observations, provenance: trace.observation_provenance, recorded_by: trace.recording_metadata }, null, 2)}</pre></details>
+const findingState = {
+  matched: "Present",
+  not_matched: "Absent",
+  repeat_pending: "Repeat pending",
+  unavailable: "Unavailable",
+  not_applicable: "Not applicable",
+};
+const measuredFields = {
+  temperature: ["Temperature", "°C"],
+  o2sat: ["SpO₂", "%"],
+  pefr_measured: ["Measured peak flow", "L/min"],
+  pefr_expected: ["Expected peak flow", "L/min"],
+};
+
+function supportingReadings(rule, observations) {
+  return (rule.measurement_criterion?.fields || []).flatMap(field => {
+    const reading = observations?.[field];
+    if (reading?.state !== "assessed") return [];
+    if (field === "on_supplemental_oxygen" && typeof reading.value === "boolean") {
+      return [reading.value ? "On supplemental oxygen" : "On room air"];
+    }
+    const format = measuredFields[field];
+    return format && Number.isFinite(reading.value)
+      ? [format[0] + " " + reading.value + " " + format[1]]
+      : [];
+  });
+}
+
+export default function MTSTrace({ trace, showChart = true }) {
+  const recorded = (trace?.executed_rules || []).filter(rule => rule.applicability !== "paediatric"
+    && (Object.hasOwn(findingState, rule.outcome) || rule.observation?.state === "unavailable"
+      || rule.observation?.state === "repeat_pending"));
+  const chart = trace?.selected_flowchart;
+  if (!recorded.length && !chart?.selection_reason && !(showChart && chart?.label)) return null;
+
+  return <details style={{ marginTop: 10, fontSize: 12.5, lineHeight: 1.5 }}>
+    <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+      Recorded findings{showChart && chart?.label ? " · " + chart.label : ""}
+    </summary>
+    {chart?.selection_reason && <p>Chart selection reason · {chart.selection_reason}</p>}
+    {recorded.length > 0 && <ul style={{ marginBlock: 6, paddingInlineStart: 20 }}>
+      {recorded.map(rule => {
+        const readings = supportingReadings(rule, trace.observations);
+        return <li key={rule.id}>
+        {rule.label}
+        <span style={{ color: T.slate }}>
+          {" · "}{rule.measurement_finding_conflict ? "Conflicting readings"
+            : findingState[rule.outcome] || findingState[rule.observation?.state] || "Pending"}
+          {trace.determining_discriminator === rule.id && " · Determining finding"}
+          {rule.observation?.note && (" · " + rule.observation.note)}
+        </span>
+        {readings.length > 0 && <div style={{ color: T.slate }}>{readings.join(" · ")}</div>}
+      </li>;
+      })}
+    </ul>}
   </details>;
 }

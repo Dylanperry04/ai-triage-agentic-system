@@ -34,6 +34,42 @@ def test_temperature_preserves_units_across_checklist_and_followup(client, value
     assert frozen["mts_assessment"]["observations"]["temperature"]["value"] == value
 
 
+def test_followup_with_explicit_celsius_preserves_precision_and_audit(client):
+    from app.config import settings
+    from app.storage.workflow_run_repository import read_workflow_run
+
+    case = uid()
+    route = f"/cases/{case}/followups"
+    response = client.post(route, headers=headers(),
+        json={"updated_vitals": {"temperature": 37.01}, "updated_temperature_unit": "C"})
+    assert response.status_code == 200, response.text
+    change = next(row for row in response.json()["changed_vitals"] if row["field"] == "temperature")
+    assert change["new"] == pytest.approx(98.618)
+    assert change["unit"] == "F"
+    assert change["new_source_value"] == 37.01 and change["new_source_unit"] == "C"
+    saved = client.get(f"/cases/{case}", headers=headers()).json()["triage"]
+    assert saved["temperature"] == 37.01 and saved["temperature_unit"] == "C"
+    workflow_run_id = response.json()["workflow_state"]["latest_workflow_run_id"]
+    run = read_workflow_run(settings.processed_dir / "workflow_runs.jsonl", workflow_run_id, case)
+    assert run["ml_input_snapshot_available"] is True
+    assert run["input_snapshot"]["temperature"] == pytest.approx(98.618)
+
+
+@pytest.mark.parametrize("body", [
+    {"updated_vitals": {"temperature": 98.6}, "updated_temperature_unit": "C"},
+    {"updated_vitals": {"temperature": 37}, "updated_temperature_unit": "F"},
+    {"updated_vitals": {"temperature": 37}, "updated_temperature_unit": "Kelvin"},
+    {"updated_vitals": {"heartrate": 92}, "updated_temperature_unit": "C"},
+])
+def test_inconsistent_followup_temperature_units_do_not_change_case(client, body):
+    case = uid()
+    route = f"/cases/{case}"
+    before = client.get(route, headers=headers()).json()["triage"]
+    response = client.post(f"{route}/followups", headers=headers(), json=body)
+    assert response.status_code == 422, response.text
+    assert client.get(route, headers=headers()).json()["triage"] == before
+
+
 @pytest.mark.parametrize("field", ["pain", "temperature", "heartrate", "resprate", "sbp", "dbp", "o2sat"])
 @pytest.mark.parametrize("value", [True, False])
 def test_boolean_is_never_a_numeric_followup(client, field, value):

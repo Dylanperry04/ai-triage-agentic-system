@@ -20,6 +20,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import settings
 from app.security.redaction import pseudonymous_case_uid
+from app.storage.entered_cases import (
+    count_entered_cases, entered_case_path, entered_case_storage_available, get_entered_case, list_entered_cases,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +107,13 @@ def _cache_signature(dataset: str) -> Any:
     sig: list = [dataset]
     if dataset == "uhl":
         sig.append(("case_cohort", settings.uhl_case_cohort, str(settings.serving_data_path)))
+        if entered_case_storage_available():
+            path = entered_case_path()
+            try:
+                intake_stat = path.stat()
+                sig.append(("app_entries", str(path), intake_stat.st_mtime_ns, intake_stat.st_size))
+            except FileNotFoundError:
+                sig.append(("app_entries", str(path), None))
         try:
             st = settings.serving_data_path.stat()
             sig.append(("uhl_dataset", st.st_mtime_ns, st.st_size))
@@ -232,9 +242,12 @@ def _load_dataset_cases(dataset: str, n: Optional[int] = None) -> List[Dict[str,
         # UI and search reads stay bounded.  The defensive cap on the legacy
         # unbounded caller avoids materialising all 777k rows in process memory.
         limit = int(n) if n is not None else 1000
-        return _uhl_repository().list_cases(
+        entries = list_entered_cases(limit=limit)
+        if len(entries) >= limit:
+            return entries
+        return entries + _uhl_repository().list_cases(
             offset=0,
-            limit=max(1, limit),
+            limit=max(1, limit - len(entries)),
         )["cases"]
     if dataset != "mimic_full":
         return []
@@ -294,7 +307,7 @@ def _load_dataset_cases(dataset: str, n: Optional[int] = None) -> List[Dict[str,
 
 def _count_dataset_cases(dataset: str) -> int:
     if dataset == "uhl":
-        return int(_uhl_repository().status()["source_rows"])
+        return count_entered_cases() + int(_uhl_repository().status()["source_rows"])
     sig = _cache_signature(dataset)
     cached = _COUNT_CACHE.get(dataset)
     if cached is not None and cached["sig"] == sig:
@@ -450,15 +463,17 @@ def _matches_search(rc: ResolvedCase, search: Optional[str]) -> bool:
     triage = rc.case.get("triage") or {}
     edstay = rc.case.get("edstay") or {}
     workflow_state = _latest_workflow_state_for_search(rc.case_uid)
+    updates = workflow_state.get("latest_triage_updates") or {}
     haystack = " ".join(
         str(v) for v in (
             rc.case_uid,
             rc.source_dataset,
             rc.stay_id,
             rc.case.get("subject_id"),
+            rc.case.get("stay_number"),
             edstay.get("subject_id"),
             edstay.get("stay_id"),
-            triage.get("chiefcomplaint"),
+            updates.get("chiefcomplaint", triage.get("chiefcomplaint")),
             triage.get("acuity"),
             edstay.get("arrival_transport"),
             workflow_state.get("case_status"),
@@ -652,7 +667,9 @@ def resolve(case_uid: str) -> Optional[ResolvedCase]:
     """
     # UHL identifiers are already SHA-derived by the validated repository and
     # have a direct SQLite index, so resolution never scans the full cohort.
-    payload = _uhl_repository().get_case(case_uid)
+    payload = get_entered_case(case_uid)
+    if payload is None:
+        payload = _uhl_repository().get_case(case_uid)
     if payload is not None:
         return ResolvedCase(
             case_uid=case_uid,

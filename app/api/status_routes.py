@@ -971,6 +971,7 @@ def _normalised_audit_records(
 
     mts_records = []
     mts_stream_sizes = {}
+    case_intakes = []
     if patient_mode:
         access_events = _read_patient_durable_records(record_kind="access_audit", limit=limit_per_stream)
         workflow_runs = _read_patient_durable_records(record_kind="workflow_run", limit=limit_per_stream)
@@ -1020,7 +1021,10 @@ def _normalised_audit_records(
             path_for("case_workflow_state.jsonl", "review application evidence"), strict=True,
         )
         if os.environ.get("LOCAL_CREDENTIALED_RESEARCH", "").lower() != "true":
+            from app.storage.entered_cases import list_entered_cases
             from app.storage.mts_repository import FILES
+            case_intakes = [redact_for_log(case) for case in list_entered_cases(limit=limit_per_stream)]
+            mts_stream_sizes["case_intakes"] = len(case_intakes)
             for kind, filename in FILES.items():
                 evidence = read_jsonl_dicts(path_for(filename, "MTS complete-journey evidence"), strict=require_complete)
                 mts_stream_sizes[kind] = len(evidence)
@@ -1047,6 +1051,7 @@ def _normalised_audit_records(
             )
 
     records = normalise_audit_records(
+        case_intakes=case_intakes,
         access_events=access_events[-limit_per_stream:],
         workflow_runs=workflow_runs,
         human_reviews=human_reviews,
@@ -1058,9 +1063,24 @@ def _normalised_audit_records(
     return records
 
 
+def _audit_case_display_identity(case_uid: str) -> Dict[str, Any]:
+    if not case_uid:
+        return {}
+    from app.security.identity import credentialed_data_access_allowed
+    if credentialed_data_access_allowed():
+        return {"display_identifier": f"Case {case_uid.rsplit('~', 1)[-1][:12].upper()}"}
+    from app.api import case_resolver, safe_dto
+    try:
+        resolved = case_resolver.resolve(case_uid)
+        return safe_dto.safe_display_identity(resolved.case) if resolved is not None else {}
+    except Exception:
+        return {}
+
+
 @router.get("/audit/dashboard",
             dependencies=[Depends(requires(authz.PERM_VIEW_AUDIT_LOG, "view_audit_dashboard"))])
 def audit_dashboard(
+    response: Response,
     limit: int = 1000,
     start_utc: str | None = None,
     end_utc: str | None = None,
@@ -1073,6 +1093,7 @@ def audit_dashboard(
     escalation_status: str | None = None,
     override_status: str | None = None,
     source_dataset: str | None = None,
+    case_uid: str | None = None,
 ) -> Dict[str, Any]:
     """Return filtered audit-dashboard data from existing redacted evidence.
 
@@ -1081,13 +1102,12 @@ def audit_dashboard(
     the response after normalisation.
     """
     limit = max(1, min(limit, 5000))
+    response.headers["Cache-Control"] = "private, no-store"
     patient_mode = os.environ.get("PATIENT_DATA_MODE", "").lower() == "true"
     from app.analytics.audit_dashboard import AuditFilters, dashboard_payload
     from app.security.redaction import assert_no_raw_identifiers
 
     records = _normalised_audit_records()
-    from app.api import case_resolver, safe_dto
-
     identity_cache: Dict[str, Dict[str, Any]] = {}
 
     def _identity_for_case(case_uid: Any) -> Dict[str, Any]:
@@ -1095,13 +1115,7 @@ def audit_dashboard(
         if not key:
             return {}
         if key not in identity_cache:
-            try:
-                rc = case_resolver.resolve(key)
-                identity_cache[key] = (
-                    safe_dto.safe_display_identity(rc.case) if rc is not None else {}
-                )
-            except Exception:
-                identity_cache[key] = {}
+            identity_cache[key] = _audit_case_display_identity(key)
         return identity_cache[key]
 
     for record in records:
@@ -1121,6 +1135,7 @@ def audit_dashboard(
             escalation_status=escalation_status,
             override_status=override_status,
             source_dataset=source_dataset,
+            case_uid=case_uid,
         ),
         limit=limit,
     )
@@ -1155,6 +1170,7 @@ def audit_journey_csv(
     escalation_status: str | None = None,
     override_status: str | None = None,
     source_dataset: str | None = None,
+    case_uid: str | None = None,
 ) -> Response:
     """Download every matching safe audit field as a patient journey CSV.
 
@@ -1163,7 +1179,6 @@ def audit_journey_csv(
     """
     from app.analytics.audit_dashboard import AuditFilters, filter_audit_records
     from app.analytics.audit_journey_export import audit_journey_csv_bytes
-    from app.api import case_resolver, safe_dto
     from app.security.redaction import assert_no_raw_identifiers
 
     try:
@@ -1177,19 +1192,12 @@ def audit_journey_csv(
 
     identity_cache: Dict[str, Dict[str, Any]] = {}
     for record in records:
-        case_uid = str(record.get("case_uid") or "").strip()
-        if not case_uid:
+        record_case_uid = str(record.get("case_uid") or "").strip()
+        if not record_case_uid:
             continue
-        if case_uid not in identity_cache:
-            try:
-                resolved = case_resolver.resolve(case_uid)
-                identity_cache[case_uid] = (
-                    safe_dto.safe_display_identity(resolved.case)
-                    if resolved is not None else {}
-                )
-            except Exception:
-                identity_cache[case_uid] = {}
-        record.update(identity_cache[case_uid])
+        if record_case_uid not in identity_cache:
+            identity_cache[record_case_uid] = _audit_case_display_identity(record_case_uid)
+        record.update(identity_cache[record_case_uid])
         assert_no_raw_identifiers(record)
 
     filtered = filter_audit_records(
@@ -1206,6 +1214,7 @@ def audit_journey_csv(
             escalation_status=escalation_status,
             override_status=override_status,
             source_dataset=source_dataset,
+            case_uid=case_uid,
         ),
     )
     content = audit_journey_csv_bytes(filtered)

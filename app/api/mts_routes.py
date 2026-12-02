@@ -46,15 +46,18 @@ def get_catalog(ctx=Depends(requires(authz.PERM_VIEW_CASE, "view_mts_catalog")))
 def get_checklist(case_uid: str, ctx=Depends(requires(authz.PERM_VIEW_CLINICAL_CONTENT, "view_mts_checklist"))):
     _research_mode()
     from app.api.case_routes import _latest_workflow_state, _case_dict_with_workflow_updates
+    from app.storage.entered_cases import entered_observation_provenance
     rc = _case(case_uid)
     state = _latest_workflow_state(case_uid)
     case = _case_dict_with_workflow_updates(rc.case, state)
+    triage = case.get("triage") or {}
     return {"case_uid": case_uid, "catalog": catalog_payload(),
-            "proposal": propose_flowchart((case.get("triage") or {}).get("chiefcomplaint")),
+            "proposal": propose_flowchart(triage.get("chiefcomplaint"),
+                                          model_complaint_category=triage.get("model_complaint_category")),
             "checklist": current_checklist(state), "revision": state.get("mts_checklist_revision"),
             "previous_checklist_requires_reassessment": bool(state.get("mts_checklist") and not current_checklist(state)),
             "observations_at": state.get("latest_triage_updates_at"),
-            "observation_provenance": state.get("observation_provenance") or {},
+            "observation_provenance": entered_observation_provenance(rc.case, state),
             "recorded_triage": {k: v for k, v in (case.get("triage") or {}).items() if k in
                 ("heartrate", "resprate", "o2sat", "sbp", "dbp", "temperature", "temperature_unit", "pain")},
             "source_triage": {k: v for k, v in (rc.case.get("triage") or {}).items() if k in
@@ -67,7 +70,10 @@ def save_checklist(case_uid: str, body: MTSChecklist,
                    ctx=Depends(requires(authz.PERM_RECORD_MTS_CHECKLIST, "record_mts_checklist"))):
     _research_mode()
     from app.api.case_routes import (_latest_workflow_state, _append_workflow_state, _case_dict_with_workflow_updates,
-        _merge_workflow_state, _is_case_closed, _active_escalation_exists)
+        _merge_workflow_state, _is_case_closed, _active_escalation_exists, _actor_identity)
+    from app.services.observation_update import CORE_MEASUREMENTS, checklist_observation_event, observation_transition
+    from app.services.information_request import information_response_transition
+    from app.storage.entered_cases import entered_observation_provenance
     rc = _case(case_uid)
     state = _latest_workflow_state(case_uid)
     if _is_case_closed(state):
@@ -85,7 +91,9 @@ def save_checklist(case_uid: str, body: MTSChecklist,
                 "checklist": previous_checklist, "status": "unchanged",
                 "assessment_required": bool(state.get("mts_checklist_requires_assessment"))}
     current_triage = _case_dict_with_workflow_updates(rc.case, state).get("triage") or {}
-    proposal = propose_flowchart(current_triage.get("chiefcomplaint"))
+    observation_provenance = entered_observation_provenance(rc.case, state)
+    proposal = propose_flowchart(current_triage.get("chiefcomplaint"),
+                                 model_complaint_category=current_triage.get("model_complaint_category"))
     if body.flowchart_id != proposal["flowchart_id"] and not body.selection_reason.strip():
         raise HTTPException(422, "Record the clinical reason for choosing a different/unmapped flowchart")
     now, revision = datetime.now(timezone.utc).isoformat(), str(uuid4())
@@ -97,7 +105,7 @@ def save_checklist(case_uid: str, body: MTSChecklist,
     from app.rules.vitals import temperature_c
     for field, observation in body.observations.items():
         if observation.state in ("source_recorded", "recorded"):
-            if observation.state == "source_recorded" and field in (state.get("observation_provenance") or {}):
+            if observation.state == "source_recorded" and field in observation_provenance:
                 raise HTTPException(422, "A clinician-entered reading is not an original source measurement; reload its provenance")
             actual = current_triage.get(field)
             if field == "temperature" and actual is not None:
@@ -129,13 +137,18 @@ def save_checklist(case_uid: str, body: MTSChecklist,
         and (field in body.reassessed_measurements or old_observations.get(field, {}).get("state") != "assessed"
              or old_observations.get(field, {}).get("value") != observation.value)]
     values["reassessed_measurements"] = []
-    supplied_finding = any(o.state in ("assessed", "not_applicable") and o.model_dump() != old_observations.get(field)
-                           for field, o in body.observations.items())
-    changed_notes = body.notes.strip() != str((previous_checklist or {}).get("notes") or "").strip()
-    request_pending = bool(state.get("request_timestamp")) and not state.get("information_response_received_at")
-    from app.services.observation_update import observation_transition
-    transition = observation_transition(state, ctx=ctx, now=now, assessed_measurements=assessed_fields,
-        answered=request_pending and bool(assessed_fields or supplied_finding or changed_notes))
+    transition = observation_transition({**state, "observation_provenance": observation_provenance},
+                                        ctx=ctx, now=now, assessed_measurements=assessed_fields)
+    request_update, _ = information_response_transition(
+        state, ctx=ctx, now=now, measured=assessed_fields, revision=revision,
+    )
+    changed_measurements = {field: updates[field] for field in assessed_fields}
+    for field, observation in body.observations.items():
+        if (observation.state == "unavailable" and field in CORE_MEASUREMENTS
+                and (old_observations.get(field, {}).get("state") != "unavailable"
+                     or current_triage.get(field) is not None)):
+            changed_measurements[field] = None
+    observation_event = checklist_observation_event(state, current_triage, changed_measurements, revision, "C")
     active_escalation = _active_escalation_exists(state)
     case_status = state.get("case_status") if active_escalation or state.get("case_status") == "request_more_info" else "new_unreviewed"
     record = _merge_workflow_state(state, {"case_uid": case_uid, "source_dataset": rc.source_dataset,
@@ -143,13 +156,14 @@ def save_checklist(case_uid: str, body: MTSChecklist,
         "latest_triage_updates": updates, "mts_checklist": values,
         "mts_checklist_revision": revision, "mts_checklist_recorded_at": now,
         "last_action": "MTS_CHECKLIST_RECORDED", "mts_checklist_recorded_by": ctx.user_id,
+        "checklist_observation_event": observation_event,
         "latest_workflow_run_id": None,
         "mts_checklist_requires_assessment": True,
         "case_status": case_status or "new_unreviewed",
         "review_status": "observations_updated_pending_assessment",
         "_reopen_for_reassessment": not active_escalation,
         "mts_checklist_recorded_roles": list(ctx.roles),
-        "mts_selection_proposal": proposal, **transition})
+        "mts_selection_proposal": proposal, **_actor_identity(ctx), **transition, **request_update})
     _append_workflow_state(record)
     return {"case_uid": case_uid, "revision": revision, "checklist": values,
             "assessment_required": True, "status": "observations_recorded_pending_triage_review"}

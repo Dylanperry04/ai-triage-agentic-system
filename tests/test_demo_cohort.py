@@ -158,8 +158,8 @@ def test_safe_case_view_discloses_selection():
     row = get_case_repository(settings).list_cases(limit=1)["cases"][0]
     payload = safe_clinical_case_view(row["case_uid"], DATASET_SOURCE, row)
     assert payload["is_curated_demo"] is True
-    assert "Not an evaluation cohort" in payload["demo_data_notice"]
-    assert "synthetic vitals" in payload["demo_data_notice"]
+    assert "workflow review only" in payload["demo_data_notice"]
+    assert "generated vital signs" in payload["demo_data_notice"]
 
 
 def test_v3_cohort_has_source_values_and_complaint_diversity():

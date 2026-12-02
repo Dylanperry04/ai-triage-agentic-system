@@ -14,7 +14,7 @@ def describe_mts_checklist(trace: dict | None) -> dict | None:
     empty = {"state": "pending_input", "pending_discriminators": [], "confirm_flowchart": False}
     if trace.get("assessment_complete") is True:
         return {**empty, "state": "complete"}
-    if trace["status"] == "select_another_flowchart":
+    if trace["status"] in {"select_another_flowchart", "vomiting_blood_requires_flowchart_review"}:
         return {**empty, "state": "pending_flowchart", "select_another_flowchart": True}
 
     if trace["status"] == "awaiting_nurse_checklist":

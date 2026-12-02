@@ -101,7 +101,7 @@ export default function Health({ session }) {
               </div>
             ))}
           </div>
-          <div style={{ fontSize: 12, color: T.slate, marginTop: 11, lineHeight: 1.5 }}>Historical training-policy figures on estimated synthetic labels; these do not measure the current hybrid policy or clinical accuracy. Full artefacts (calibration, confusion matrix and model comparisons) live under Model Evidence.</div>
+          <div style={{ fontSize: 12, color: T.slate, marginTop: 11, lineHeight: 1.5 }}>Historical training-policy figures use estimated acuity labels. Model Evidence has the current policy replay, calibration and model comparisons. Independent clinical validation is pending.</div>
         </Card>
       ) : <EmptyState>Model report artefacts not available to this role or not configured in this profile.</EmptyState>}
     </div>

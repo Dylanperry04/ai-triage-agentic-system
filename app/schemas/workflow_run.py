@@ -121,24 +121,11 @@ def build_workflow_run_record(result, run_id: str, timestamp_utc: str,
     input_schema: list[str] = []
     input_snapshot: Dict[str, Any]
     try:
-        from types import SimpleNamespace
         from app.constants import DATASET_SOURCE, MODEL_INPUT_COLUMNS, MODEL_SHA256
         if ti.source_dataset != DATASET_SOURCE:
             raise ValueError("not the active UHL serving source")
-        from ml_training.uhl_synthetic.serving import uhl_dataframe_from_triage_inputs
-        frame = uhl_dataframe_from_triage_inputs([SimpleNamespace(
-            age=ti.age,
-            arrival_time=ti.intime,
-            presenting_complaint=ti.chiefcomplaint,
-            temperature=ti.temperature,
-            temperature_unit=ti.temperature_unit,
-            heartrate=ti.heartrate,
-            resprate=ti.resprate,
-            o2sat=ti.o2sat,
-            sbp=ti.sbp,
-            dbp=ti.dbp,
-            pain=ti.pain,
-        )])
+        from ml_training.uhl_synthetic.serving import uhl_dataframe_from_triage_inputs, uhl_serving_input
+        frame = uhl_dataframe_from_triage_inputs([uhl_serving_input(ti)])
         row = frame.iloc[0]
         input_schema = list(MODEL_INPUT_COLUMNS)
         input_snapshot = {
@@ -152,7 +139,7 @@ def build_workflow_run_record(result, run_id: str, timestamp_utc: str,
         input_schema = []
         input_snapshot = {
             k: getattr(ti, k, None) for k in (
-                "age", "chiefcomplaint", "heartrate", "resprate", "o2sat",
+                "age", "chiefcomplaint", "model_complaint_category", "heartrate", "resprate", "o2sat",
                 "sbp", "dbp", "temperature", "temperature_unit", "pain",
             )
         }
@@ -217,5 +204,8 @@ def triage_input_fingerprint(triage_input) -> str:
     """Bind saved display evidence to the exact leakage-filtered input."""
     import hashlib
     import json
-    return hashlib.sha256(json.dumps(triage_input.model_dump(mode="json"),
+    payload = triage_input.model_dump(mode="json")
+    if payload.get("model_complaint_category") is None:
+        payload.pop("model_complaint_category", None)
+    return hashlib.sha256(json.dumps(payload,
         sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()

@@ -144,6 +144,30 @@ def test_audit_journey_route_is_not_dashboard_page_limited(monkeypatch):
     assert "source.input_snapshot.temperature" in body
 
 
+def test_exact_case_export_keeps_other_encounters_out(monkeypatch):
+    from app.api import status_routes
+
+    record = _run_record()
+    another = {**record, "case_uid": "uhl~case-ab"}
+    unrelated_access = {**record, "case_uid": "", "record_kind": "access_event"}
+    monkeypatch.setattr(status_routes, "_normalised_audit_records",
+                        lambda **_: [record, another, unrelated_access])
+    monkeypatch.setattr(status_routes, "_audit_case_display_identity", lambda _: {})
+    response = status_routes.audit_journey_csv(case_uid=record["case_uid"])
+    rows = list(csv.DictReader(io.StringIO(response.body.decode("utf-8-sig"))))
+    assert [row["case_uid"] for row in rows] == [record["case_uid"]]
+
+
+def test_credentialed_audit_label_does_not_read_patient_identity(monkeypatch):
+    from app.api import case_resolver, status_routes
+
+    monkeypatch.setenv("PATIENT_DATA_MODE", "true")
+    monkeypatch.setattr(case_resolver, "resolve", lambda _: pytest.fail("patient row read from audit"))
+    assert status_routes._audit_case_display_identity("uhl~abcdef1234567890") == {
+        "display_identifier": "Case ABCDEF123456",
+    }
+
+
 def test_journey_csv_preserves_reconstructable_mts_trace():
     import json
     from app.analytics.audit_journey_export import audit_journey_csv_bytes

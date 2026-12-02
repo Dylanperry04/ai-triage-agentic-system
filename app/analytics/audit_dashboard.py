@@ -12,6 +12,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any, Iterable, Mapping
 
 
@@ -118,6 +119,7 @@ def _record_base(
 
 def normalise_audit_records(
     *,
+    case_intakes: Iterable[Mapping[str, Any]] = (),
     access_events: Iterable[Mapping[str, Any]] = (),
     workflow_runs: Iterable[Mapping[str, Any]] = (),
     human_reviews: Iterable[Mapping[str, Any]] = (),
@@ -127,11 +129,77 @@ def normalise_audit_records(
     review_application_states: Iterable[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    from app.schemas.rerun import compute_movement
+    from app.services.observation_update import CORE_MEASUREMENTS, checklist_observation_event
     from app.storage.review_outcome import reconcile_review_outcomes
     workflow_states = list(workflow_states)
+    committed_runs = {
+        (_text(state.get("case_uid")), _text(state.get("latest_workflow_run_id")))
+        for state in workflow_states
+        if state.get("latest_workflow_run_id")
+    }
+    checklist_assessments: dict[tuple[str, str], Mapping[str, Any]] = {}
+    historical_observations: dict[tuple[str, str], dict[str, Any]] = {}
+    previous_states: dict[str, Mapping[str, Any]] = {}
+    for state in sorted(workflow_states, key=lambda row: _text(row.get("updated_at_utc"))):
+        case_uid = _text(state.get("case_uid"))
+        revision = _text(state.get("mts_checklist_revision"))
+        action = state.get("last_action")
+        observed_at = _text(state.get("updated_at_utc"))
+        if revision and action == "ASSESSMENT_RUN" and state.get("latest_workflow_run_id"):
+            checklist_assessments.setdefault((case_uid, revision), state)
+        if (revision and action == "MTS_CHECKLIST_RECORDED" and "checklist_observation_event" not in state
+                and observed_at and observed_at == state.get("last_vitals_updated_at")):
+            # Older checklist snapshots stored per-measurement provenance.
+            # Recover readings explicitly observed in this event only.
+            updates = state.get("latest_triage_updates") or {}
+            provenance = state.get("observation_provenance") or {}
+            changes = {field: updates[field] for field in CORE_MEASUREMENTS if field in updates
+                       and (provenance.get(field) or {}).get("observed_at") == observed_at}
+            if changes:
+                previous = previous_states.get(case_uid, {})
+                historical_observations[case_uid, revision] = checklist_observation_event(
+                    previous, previous.get("latest_triage_updates") or {}, changes, revision,
+                    updates.get("temperature_unit") or "F",
+                )
+        previous_states[case_uid] = state
     # Application evidence can cover a longer history than the displayed event
     # window. Display pagination must not decide whether a decision took effect.
     application_states = workflow_states if review_application_states is None else review_application_states
+
+    for intake in case_intakes:
+        identity = intake.get("audit_metadata") or {}
+        triage = intake.get("triage") or {}
+        arrival = (intake.get("edstay") or {}).get("intime")
+        input_snapshot = {
+            field: triage[field]
+            for field in ("age", "temperature", "heartrate", "resprate", "o2sat", "sbp", "dbp", "pain")
+            if field in triage
+        }
+        input_snapshot["presenting_complaint"] = triage.get("chiefcomplaint")
+        record = _record_base(
+            record_kind="case_intake",
+            source_record={
+                "arrival_at_utc": arrival,
+                "record_origin": intake.get("record_origin"),
+                "input_snapshot": input_snapshot,
+                "model_complaint_category": triage.get("model_complaint_category"),
+                "temperature_unit": triage.get("temperature_unit"),
+            },
+            timestamp=identity.get("submitted_at_utc"),
+            case_uid=intake.get("case_uid"),
+            source_dataset=intake.get("source_dataset"),
+            reviewer_role=identity.get("actor_role"),
+            action_type="case_registered",
+        )
+        record.update(
+            summary="Case registered",
+            arrival_at_utc=arrival,
+            actor_user_id=identity.get("actor_user_id"),
+            actor_display_name=identity.get("actor_display_name"),
+            actor_identity_verified=bool(identity.get("actor_identity_verified")),
+        )
+        records.append(record)
 
     for evidence in mts_records:
         kind = evidence.get("record_kind", "mts_research_evidence")
@@ -186,6 +254,10 @@ def normalise_audit_records(
         rec["actor_type"] = _text(run.get("performed_by_actor_type")) or "human"
         rec["reviewer_role"] = _text(run.get("performed_by_role"))
         rec["assessment_execution_mode"] = _text(run.get("assessment_execution_mode"))
+        if rec["assessment_execution_mode"] == "automatic_followup_after_observations":
+            rec["assessment_application_verified"] = (
+                rec["case_uid"], rec["workflow_run_id"]
+            ) in committed_runs
         rec["assessment_triggered_by_user_id"] = _text(
             run.get("assessment_triggered_by_user_id")
         )
@@ -282,21 +354,21 @@ def normalise_audit_records(
         records.append(rec)
 
     for rerun in workflow_reruns:
+        run_id = _text(rerun.get("workflow_run_id"))
+        confirmed = not run_id or (_text(rerun.get("case_uid")), run_id) in committed_runs
         rec = _record_base(
-            record_kind="workflow_rerun",
+            record_kind="workflow_rerun" if confirmed else "workflow_rerun_attempt",
             source_record=rerun,
             timestamp=rerun.get("timestamp_utc"),
             case_uid=rerun.get("case_uid"),
             source_dataset=rerun.get("source_dataset"),
             action_type="followup_reassessment",
-            decision_type=rerun.get("movement") or "NO_CHANGE",
+            decision_type=rerun.get("movement"),
             triage_level=rerun.get("new_final_acuity"),
             predicted_category=rerun.get("new_category"),
-            escalation_status=(
-                "pending" if str(rerun.get("movement") or "").upper() == "ESCALATION" else ""
-            ),
             override_status=rerun.get("override_applied_new"),
         )
+        rec["workflow_run_id"] = run_id
         changed = rerun.get("changed_vitals") or []
         fields = [str((item or {}).get("field")) for item in changed if isinstance(item, dict)]
         rec["changed_fields"] = [field for field in fields if field]
@@ -307,10 +379,14 @@ def normalise_audit_records(
         rec["actor_user_id"] = _text(rerun.get("performed_by_user_id"))
         rec["actor_display_name"] = _text(rerun.get("performed_by_display_name"))
         rec["actor_identity_verified"] = bool(rerun.get("performed_by_identity_verified"))
-        rec["summary"] = f"Reassessment: {rec['decision_type']}"
+        rec["summary"] = (
+            f"Reassessment: {rec['decision_type'] or 'advisory unavailable'}"
+            if confirmed else "Reassessment application could not be verified"
+        )
         records.append(rec)
 
     for state in workflow_states:
+        action = state.get("last_action") or state.get("review_status")
         rec = _record_base(
             record_kind="workflow_state",
             source_record=state,
@@ -318,7 +394,7 @@ def normalise_audit_records(
             case_uid=state.get("case_uid"),
             source_dataset=state.get("source_dataset"),
             reviewer_role=state.get("reviewer_role"),
-            action_type=state.get("last_action") or state.get("review_status"),
+            action_type=action,
             decision_type=state.get("review_status"),
             triage_level=_first(
                 (state.get("escalation_evidence") or {}).get("new_acuity"),
@@ -335,8 +411,11 @@ def normalise_audit_records(
         rec["actor_display_name"] = _text(state.get("actor_display_name"))
         rec["actor_identity_verified"] = bool(state.get("actor_identity_verified"))
         rec["assigned_acuity"] = canonical_acuity(state.get("assigned_acuity"))
+        action_run_id = state.get("latest_workflow_run_id") if action in {
+            "ASSESSMENT_RUN", "FOLLOWUP_REASSESSMENT"
+        } else state.get("workflow_run_id") or state.get("latest_workflow_run_id")
         rec["workflow_run_id"] = _text(
-            state.get("workflow_run_id") or state.get("latest_workflow_run_id")
+            action_run_id
         )
         rec["previous_acuity"] = canonical_acuity(state.get("previous_acuity"))
         rec["final_clinician_acuity"] = canonical_acuity(
@@ -359,6 +438,29 @@ def normalise_audit_records(
         rec["overdue_vitals_alert_active"] = _boolish(
             state.get("overdue_vitals_alert_active")
         )
+        observation = state.get("checklist_observation_event") or historical_observations.get(
+            (rec["case_uid"], _text(state.get("mts_checklist_revision")))
+        )
+        if action == "MTS_CHECKLIST_RECORDED" and isinstance(observation, dict):
+            assessment = checklist_assessments.get(
+                (rec["case_uid"], _text(observation.get("checklist_revision"))), {}
+            )
+            previous = canonical_acuity(observation.get("previous_acuity"))
+            current = canonical_acuity(assessment.get("latest_system_acuity"))
+            changed_vitals = [change for change in (observation.get("changed_vitals") or [])
+                              if isinstance(change, dict) and change.get("field")]
+            rec.update(
+                reassessment_event=True,
+                reassessment_workflow_run_id=assessment.get("latest_workflow_run_id"),
+                reassessment_at=assessment.get("latest_assessment_at"),
+                reassessment_movement=compute_movement(previous, current),
+                previous_workflow_run_id=observation.get("previous_workflow_run_id"),
+                previous_assessment_at=observation.get("previous_assessment_at"),
+                previous_acuity=previous,
+                new_acuity=current,
+                changed_vitals=changed_vitals,
+                changed_fields=[change["field"] for change in changed_vitals],
+            )
         records.append(rec)
 
     records.sort(key=lambda row: row.get("timestamp_epoch") or 0, reverse=True)
@@ -383,6 +485,7 @@ class AuditFilters:
     escalation_status: str | None = None
     override_status: str | None = None
     source_dataset: str | None = None
+    case_uid: str | None = None
 
 
 def filter_audit_records(
@@ -392,6 +495,7 @@ def filter_audit_records(
     start_dt = _parse_dt(filters.start_utc)
     end_dt = _parse_dt(filters.end_utc)
     patient = _text(filters.patient_or_case)
+    case_uid = _text(filters.case_uid)
     triage = _text(filters.triage_level)
     acuity_filter = canonical_acuity(filters.acuity)
     role = _text(filters.reviewer_role)
@@ -403,6 +507,8 @@ def filter_audit_records(
 
     out: list[dict[str, Any]] = []
     for rec in records:
+        if case_uid and _text(rec.get("case_uid")) != case_uid:
+            continue
         rec_dt = _parse_dt(rec.get("timestamp_utc"))
         if start_dt and (rec_dt is None or rec_dt < start_dt):
             continue
@@ -601,6 +707,32 @@ _TREND_VITALS = {
 }
 
 
+def _trend_measurement(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if isfinite(numeric) else None
+
+
+def _trend_baseline(record: Mapping[str, Any]) -> dict[str, float]:
+    source = record.get("source_record") or {}
+    snapshot = source.get("input_snapshot") or {}
+    if not isinstance(snapshot, Mapping):
+        return {}
+    temperature_unit = snapshot.get("temperature_unit") or source.get("temperature_unit") or "F"
+    values = {}
+    for field in _TREND_VITALS:
+        value = _trend_measurement(snapshot.get(field))
+        if value is not None:
+            if field == "temperature" and _text(temperature_unit).upper() in {"C", "°C"}:
+                value = round(value * 9 / 5 + 32, 6)
+            values[field] = value
+    return values
+
+
 def _patient_reassessment_trends(
     records: Iterable[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -610,28 +742,84 @@ def _patient_reassessment_trends(
     or malformed legacy vital changes are ignored field-by-field.
     """
     grouped: dict[str, list[dict[str, Any]]] = {}
+    snapshots: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
         case_uid = _text(rec.get("case_uid"))
-        if rec.get("record_kind") == "workflow_rerun" and case_uid:
+        if not case_uid:
+            continue
+        kind = rec.get("record_kind")
+        if kind == "case_intake":
+            grouped.setdefault(case_uid, [])
+        if kind in {"case_intake", "workflow_run"} and rec.get("assessment_application_verified") is not False:
+            snapshots.setdefault(case_uid, []).append(rec)
+        if kind == "workflow_rerun":
+            fields = (rec.get("source_record") or {}).get("changed_fields") or rec.get("changed_fields") or ()
+            # A request response consisting solely of text or an attachment
+            # belongs in the journey. It is not a repeated vital observation
+            # or a reassessment on different structured inputs.
+            if not rec.get("changed_vitals") and fields and not {
+                "chiefcomplaint", "model_complaint_category",
+            }.intersection(fields):
+                continue
+        if kind == "workflow_rerun" or rec.get("reassessment_event"):
             grouped.setdefault(case_uid, []).append(rec)
     output: list[dict[str, Any]] = []
     summary = Counter()
     for case_uid, events in grouped.items():
         events.sort(key=lambda item: item.get("timestamp_epoch") or 0)
+        seen_events = set()
+        unique_events = []
+        for event in events:
+            source = event.get("source_record") or {}
+            event_key = _text(
+                event.get("reassessment_workflow_run_id")
+                or source.get("workflow_run_id") or source.get("rerun_id")
+                or (source.get("checklist_observation_event") or {}).get("checklist_revision")
+                or source.get("mts_checklist_revision")
+            )
+            if event_key and event_key in seen_events:
+                continue
+            if event_key:
+                seen_events.add(event_key)
+            unique_events.append(event)
+        events = unique_events
+
+        case_snapshots = sorted(snapshots.get(case_uid, ()), key=lambda row: row.get("timestamp_epoch") or 0)
+        intake = next((row for row in case_snapshots if row["record_kind"] == "case_intake"), None)
+        first_event_epoch = events[0].get("timestamp_epoch") if events else None
+        first_run = next((row for row in case_snapshots
+                          if row["record_kind"] == "workflow_run"
+                          and (first_event_epoch is None or (row.get("timestamp_epoch") or 0) < first_event_epoch)), None)
+        baseline = intake or first_run
+        if not events and baseline is None:
+            continue
         advisory_points: list[dict[str, Any]] = []
-        vital_series: dict[str, list[dict[str, Any]]] = {}
+        vital_series = {
+            field: [{"sequence": 0, "timestamp_utc": baseline.get("timestamp_utc"), "value": value,
+                     "point_type": "initial_observations"}]
+            for field, value in _trend_baseline(baseline or {}).items()
+        }
         movement_events: list[dict[str, Any]] = []
         if events:
             previous = canonical_acuity(events[0].get("previous_acuity"))
             if previous is not None:
                 advisory_points.append({
                     "sequence": 0,
-                    "timestamp_utc": events[0].get("timestamp_utc"),
+                    "timestamp_utc": events[0].get("previous_assessment_at"),
                     "acuity": previous,
                     "point_type": "before_first_reassessment",
                 })
+        elif first_run and first_run.get("acuity") is not None:
+            advisory_points.append({
+                "sequence": 0,
+                "timestamp_utc": first_run.get("timestamp_utc"),
+                "acuity": first_run["acuity"],
+                "point_type": "initial_assessment",
+            })
         for index, event in enumerate(events, start=1):
-            movement = _text(event.get("decision_type")).upper()
+            movement = _text(
+                event.get("reassessment_movement") if event.get("reassessment_event") else event.get("decision_type")
+            ).upper()
             direction = (
                 "deteriorating" if movement == "ESCALATION"
                 else "improving" if movement in {"DE_ESCALATION", "DE-ESCALATION"}
@@ -639,13 +827,12 @@ def _patient_reassessment_trends(
                 else "insufficient_data"
             )
             new_acuity = canonical_acuity(event.get("new_acuity"))
-            if new_acuity is not None:
-                advisory_points.append({
-                    "sequence": index,
-                    "timestamp_utc": event.get("timestamp_utc"),
-                    "acuity": new_acuity,
-                    "point_type": "reassessment",
-                })
+            advisory_points.append({
+                "sequence": index,
+                "timestamp_utc": event.get("reassessment_at") or event.get("timestamp_utc"),
+                "acuity": new_acuity,
+                "point_type": "reassessment",
+            })
             safe_changes = []
             for change in event.get("changed_vitals") or []:
                 if not isinstance(change, dict):
@@ -653,25 +840,18 @@ def _patient_reassessment_trends(
                 field = _text(change.get("field"))
                 if field not in _TREND_VITALS:
                     continue
-                try:
-                    previous_value = (
-                        float(change["previous"])
-                        if change.get("previous") not in (None, "") else None
-                    )
-                    new_value = (
-                        float(change["new"])
-                        if change.get("new") not in (None, "") else None
-                    )
-                except (TypeError, ValueError):
+                previous_value = _trend_measurement(change.get("previous"))
+                new_value = _trend_measurement(change.get("new"))
+                if new_value is None and (change.get("new") is not None or "new" not in change):
                     continue
                 if previous_value is not None and not vital_series.get(field):
                     vital_series.setdefault(field, []).append({
                         "sequence": index - 1,
-                        "timestamp_utc": event.get("timestamp_utc"),
+                        "timestamp_utc": None,
                         "value": previous_value,
                         "point_type": "previous",
                     })
-                if new_value is not None:
+                if new_value is not None or vital_series.get(field):
                     vital_series.setdefault(field, []).append({
                         "sequence": index,
                         "timestamp_utc": event.get("timestamp_utc"),
@@ -691,8 +871,9 @@ def _patient_reassessment_trends(
                 "changed_vitals": safe_changes,
             })
         latest_direction = movement_events[-1]["direction"] if movement_events else "insufficient_data"
-        summary[latest_direction] += 1
-        identity = events[-1]
+        if events:
+            summary[latest_direction] += 1
+        identity = events[-1] if events else first_run or baseline
         output.append({
             "case_uid": case_uid,
             "patient_display_name": identity.get("patient_display_name"),
@@ -701,6 +882,7 @@ def _patient_reassessment_trends(
             "display_identifier": identity.get("display_identifier"),
             "latest_direction": latest_direction,
             "reassessment_count": len(events),
+            "latest_recorded_at": identity.get("timestamp_utc"),
             "advisory_acuity_series": advisory_points,
             "vital_series": [
                 {
@@ -709,22 +891,17 @@ def _patient_reassessment_trends(
                     "unit": _TREND_VITALS[field][1],
                     "points": points,
                 }
-                for field, points in sorted(vital_series.items())
+                for field, points in vital_series.items()
             ],
             "events": movement_events,
         })
-    output.sort(
-        key=lambda item: (
-            {"deteriorating": 0, "improving": 1, "unchanged": 2}.get(item["latest_direction"], 3),
-            -item["reassessment_count"],
-        )
-    )
+    output.sort(key=lambda item: _text(item["latest_recorded_at"]), reverse=True)
     return output[:250], {
         "deteriorating": summary["deteriorating"],
         "improving": summary["improving"],
         "unchanged": summary["unchanged"],
         "insufficient_data": summary["insufficient_data"],
-        "patients_with_reassessments": len(output),
+        "patients_with_reassessments": sum(summary.values()),
     }
 
 

@@ -26,7 +26,7 @@ FORBIDDEN_KEYS = {
 # Triage-time vital/feature fields that ARE safe to surface (clinical content).
 SAFE_TRIAGE_FIELDS = (
     "temperature", "temperature_unit", "heartrate", "resprate", "o2sat",
-    "sbp", "dbp", "pain", "chiefcomplaint", "age",
+    "sbp", "dbp", "pain", "chiefcomplaint", "model_complaint_category", "age",
 )
 
 # Demographic fields surfaced only if present and approved (coarse).
@@ -219,7 +219,7 @@ def safe_case_summary(
     return strip_identifiers(out)
 
 
-def _demo_notice(case: Dict[str, Any]) -> Dict[str, Any]:
+def case_source_notice(case: Dict[str, Any]) -> Dict[str, Any]:
     if case.get("curated_demo"):
         from app.constants import DEMO_COHORT_NOTICE
         return {
@@ -231,7 +231,7 @@ def _demo_notice(case: Dict[str, Any]) -> Dict[str, Any]:
             "is_synthetic_demo": True,
             "demo_data_notice": (
                 case.get("demo_data_notice")
-                or "Synthetic case; not a recorded patient observation."
+                or "Preloaded case with generated observations."
             ),
         }
     if case.get("public_mimic_demo"):
@@ -239,7 +239,7 @@ def _demo_notice(case: Dict[str, Any]) -> Dict[str, Any]:
             "is_public_mimic_demo": True,
             "demo_data_notice": (
                 case.get("demo_data_notice")
-                or "Public MIMIC-IV-ED sample. View-only data."
+                or "Public MIMIC-IV-ED record. View-only data."
             ),
         }
     return {}
@@ -273,9 +273,10 @@ def safe_clinical_case_view(
         "source_dataset": source_dataset,
         **safe_display_identity(case),
         "triage": triage_safe,
+        "record_origin": case.get("record_origin") or "preloaded",
         "demographics": demo_safe,
         "queue_metadata": _safe_queue_metadata(case),
-        **_demo_notice(case),
+        **case_source_notice(case),
     }
     if workflow_state:
         view["workflow_state"] = workflow_state
@@ -322,6 +323,7 @@ def safe_assessment_response(case_uid: str, source_dataset: str,
         "mts_checklist_summary": describe_mts_checklist(mts),
         "ml_prediction_error": ml_error,
         "model_note": ml_prediction.get("model_note"),
+        "prediction_input_guidance": ml_prediction.get("prediction_input_guidance"),
         "rules_category": decision.get("category"),
         "override_applied": faa.get("override_applied") or decision.get("override_applied"),
         "override_note": faa.get("override_note") or decision.get("override_note"),

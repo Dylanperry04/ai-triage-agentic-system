@@ -16,6 +16,11 @@ class VitalChange(BaseModel):
     field: str
     previous: Optional[float] = None
     new: Optional[float] = None
+    unit: Optional[str] = None
+    previous_source_value: Optional[float] = None
+    previous_source_unit: Optional[str] = None
+    new_source_value: Optional[float] = None
+    new_source_unit: Optional[str] = None
 
 
 class ScanUploadMetadata(BaseModel):
@@ -43,6 +48,7 @@ class WorkflowRerunRecord(BaseModel):
     rerun_id: str
     timestamp_utc: str
     case_uid: str
+    workflow_run_id: Optional[str] = None
     source_dataset: Optional[str] = None
     stay_id: Optional[int] = None
 
@@ -59,7 +65,10 @@ class WorkflowRerunRecord(BaseModel):
     changed_fields: List[str] = Field(default_factory=list)
     previous_chiefcomplaint: Optional[str] = None
     new_chiefcomplaint: Optional[str] = None
+    previous_model_complaint_category: Optional[str] = None
+    new_model_complaint_category: Optional[str] = None
     updated_context: Optional[str] = None
+    information_responses: List[Dict[str, Any]] = Field(default_factory=list)
     scan_uploads: List[ScanUploadMetadata] = Field(default_factory=list)
     movement: Optional[str] = None  # ESCALATION | DE_ESCALATION | NO_CHANGE
     override_applied_new: bool = False

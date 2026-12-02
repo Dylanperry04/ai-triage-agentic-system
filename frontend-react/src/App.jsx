@@ -5,6 +5,7 @@ import { Sidebar, Header, navForSession, NAV } from "./shell.jsx";
 import { api, setDemoIdentity } from "./api.js";
 import { mergeNotificationFallback, notificationDestination, reconcileNotificationSnapshot } from "./notificationState.js";
 import SignIn from "./views/SignIn.jsx";
+import CaseIntake from "./CaseIntake.jsx";
 import Triage from "./views/Triage.jsx";
 import ReviewQueue from "./views/ReviewQueue.jsx";
 import Itd from "./views/Itd.jsx";
@@ -18,6 +19,7 @@ const ModelPerformance = React.lazy(() => import("./views/ModelPerformance.jsx")
 export default function App() {
   const [session, setSession] = useState(null);
   const [entered, setEntered] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [persona, setPersona] = useState(null);
   const [tab, setTab] = useState(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -29,8 +31,11 @@ export default function App() {
   const [searchResults, setSearchResults] = useState(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState(null);
+  const [caseChangeRevision, setCaseChangeRevision] = useState(0);
   const [focusUid, setFocusUid] = useState(null);
+  const [intakeOpen, setIntakeOpen] = useState(false);
   const searchSeq = useRef(0);
+  const caseRefreshSeq = useRef(0);
   const loadedDepth = useRef(200);
   const [meta, setMeta] = useState(null);
   const [decisionMap, setDecisionMap] = useState({});
@@ -73,22 +78,35 @@ export default function App() {
   useEffect(() => { api.systemMeta().then(setMeta).catch(() => setMeta(null)); }, []);
 
   const refreshCases = useCallback(() => {
+    const request = ++caseRefreshSeq.current;
     const canView = (session?.permissions || []).includes("can_view_case");
     if (!canView) { setCases([]); return; }
     // Refresh preserves the loaded depth so "load more" pages are not lost
     // every time an action refreshes the list.
     const limit = Math.min(1000, Math.max(200, loadedDepth.current));
-    api.listCases({ limit }).then((r) => { setCases(r.cases || []); setCasesMeta(r.pagination || null); setCasesError(null); })
-      .catch((e) => { setCases([]); setCasesMeta(null); setCasesError(`Cases unavailable: ${e.detail || e.message}`); });
+    return api.listCases({ limit }).then((r) => {
+      if (request !== caseRefreshSeq.current) return;
+      setCases(r.cases || []); setCasesMeta(r.pagination || null); setCasesError(null);
+    }).catch((e) => {
+      if (request !== caseRefreshSeq.current) return;
+      setCases([]); setCasesMeta(null); setCasesError(`Cases unavailable: ${e.detail || e.message}`);
+    });
   }, [session]);
+  const refreshAfterCaseChange = useCallback(() => {
+    searchSeq.current += 1;
+    setCaseChangeRevision(v => v + 1);
+    return refreshCases();
+  }, [refreshCases]);
 
   /* Server-side pagination: append the next page (the backend reports
      has_more / next_offset) and dedupe by case_uid. */
   const loadMoreCases = useCallback(() => {
     if (!casesMeta?.has_more || casesMeta?.next_offset == null || loadingMore) return;
+    const currentRefresh = caseRefreshSeq.current;
     setLoadingMore(true);
     api.listCases({ limit: 200, offset: casesMeta.next_offset })
       .then((r) => {
+        if (currentRefresh !== caseRefreshSeq.current) return;
         setCases((prev) => {
           const seen = new Set((prev || []).map((c) => c.case_uid));
           const merged = [...(prev || []), ...(r.cases || []).filter((c) => !seen.has(c.case_uid))];
@@ -104,12 +122,12 @@ export default function App() {
   /* Server-side search: the /cases endpoint filters with ?q= across the full
      case window, so searching is not limited to the locally loaded page. */
   useEffect(() => {
+    const seq = ++searchSeq.current;
     const q = query.trim();
     if (!entered || !(session?.permissions || []).includes("can_view_case")) return;
     if (!q) { setSearchResults(null); setSearchBusy(false); setSearchError(null); return; }
     setSearchBusy(true);
     setSearchError(null);
-    const seq = ++searchSeq.current;
     const t = setTimeout(() => {
       api.listCases({ q, limit: 200 })
         .then((r) => { if (seq === searchSeq.current) setSearchResults(r.cases || []); })
@@ -117,7 +135,7 @@ export default function App() {
         .finally(() => { if (seq === searchSeq.current) setSearchBusy(false); });
     }, 350);
     return () => clearTimeout(t);
-  }, [query, entered, session]);
+  }, [query, entered, session, caseChangeRevision]);
 
   const signIn = async (role, personName) => {
     if (session?.demo_role_switcher_available && role) {
@@ -127,15 +145,32 @@ export default function App() {
     }
     setEntered(true);
   };
-  const signOut = () => {
+  const clearWorkspace = useCallback(() => {
     notificationNavigation.current += 1;
-    const platformLogout = session?.logout_url === "/.auth/logout?post_logout_redirect_uri=%2F";
+    caseRefreshSeq.current += 1;
+    searchSeq.current += 1;
     setDemoIdentity(null, null); setEntered(false); setPersona(null); setTab(null);
     setCases(null); setDecisionMap({}); setNotifs([]); announcedNotifs.current = new Set();
+    setToasts([]); setNotifOpen(false); setSweepError(null); setPollError(null);
+    setCasesMeta(null); setCasesError(null); setLoadingMore(false); loadedDepth.current = 200;
+    setQuery(""); setSearchResults(null); setSearchBusy(false); setSearchError(null); setFocusUid(null); setIntakeOpen(false);
     notificationBaselineLoaded.current = false; setSelectedUid(null);
+  }, []);
+  const signOut = () => {
+    const platformLogout = session?.logout_url === "/.auth/logout?post_logout_redirect_uri=%2F";
+    clearWorkspace();
     if (platformLogout) window.location.assign("/.auth/logout?post_logout_redirect_uri=%2F");
     else api.authSession().then(setSession).catch(() => {});
   };
+  useEffect(() => {
+    if (!entered) return;
+    const lockWorkspace = () => {
+      clearWorkspace();
+      setSessionExpired(true);
+    };
+    window.addEventListener("alter:session-expired", lockWorkspace);
+    return () => window.removeEventListener("alter:session-expired", lockWorkspace);
+  }, [clearWorkspace, entered]);
 
   const navItems = useMemo(() => navForSession(session), [session]);
   useEffect(() => {
@@ -263,6 +298,13 @@ export default function App() {
     selectTriageCase(current.case_uid);
     setTab("triage");
   };
+  const openCreatedCase = (created) => {
+    if (!created?.case_uid) throw new Error("The new case response could not be linked to the worklist.");
+    pinCase(created);
+    selectTriageCase(created.case_uid);
+    setIntakeOpen(false);
+    refreshAfterCaseChange();
+  };
   const onOpenCase = async (n) => {
     setNotifOpen(false);
     const request = ++notificationNavigation.current;
@@ -321,13 +363,29 @@ export default function App() {
     refreshCases();
   }, [refreshCases]);
 
-  const recordDecision = useCallback((uid, prio) => {
+  const recordDecision = useCallback((uid, prio, workflowState) => {
     const n = Number(prio);
     if (uid && Number.isInteger(n) && n >= 1 && n <= 5) {
       setDecisionMap((m) => ({ ...m, [uid]: n }));
     }
+    if (uid && workflowState) {
+      const update = rows => rows?.map(row => {
+        if (row.case_uid !== uid) return row;
+        if ((row.workflow_state?.state_revision || 0) > (workflowState.state_revision || 0)) return row;
+        return { ...row, workflow_state: workflowState };
+      }) ?? rows;
+      setCases(update);
+      setSearchResults(update);
+    }
   }, []);
 
+  if (sessionExpired) return (
+    <><GlobalStyle /><main className="alter" style={{ maxWidth: 440, margin: "15vh auto", padding: 24 }}>
+      <h1>Session expired</h1>
+      <p>Sign in again and reopen the case to check which changes were saved.</p>
+      <a href="/">Return to sign-in</a>
+    </main></>
+  );
   if (!session) return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: T.canvas, fontFamily: T.font, color: T.slate, gap: 12 }}><Spinner /> Connecting to the triage backend…</div>
   );
@@ -340,15 +398,17 @@ export default function App() {
   const canAttachSupportingFiles = session.supporting_file_handoff_available &&
     (session.roles || []).includes("triage_nurse") &&
     (session.permissions || []).includes("can_provide_requested_information");
+  const canRegisterCase = (session.roles || []).includes("triage_nurse") &&
+    (session.permissions || []).includes("can_record_mts_checklist");
   const presentation = Boolean(meta?.presentation_ui_mode);
   const searchActive = query.trim().length > 0;
 
   const view = (() => {
     switch (tab) {
-      case "triage": return <Triage cases={searchActive ? (searchResults || []) : (cases || [])} casesError={searchActive ? (searchError || casesError) : casesError} casesLoading={!searchActive && cases === null} refresh={refreshCases} selectedUid={selectedUid} setSelectedUid={selectTriageCase} query={query} searchActive={searchActive} searchBusy={searchBusy} toast={toast} onDecision={recordDecision} permissions={session.permissions || []} canExplainAcuity={canExplainAcuity} canAttachSupportingFiles={canAttachSupportingFiles} presentation={presentation} serverTotal={casesMeta?.total ?? (cases || []).length} hasMore={Boolean(casesMeta?.has_more)} onLoadMore={loadMoreCases} loadingMore={loadingMore} navigationGuard={triageNavigation} />;
-      case "review": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
-      case "escalations": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} decisionMap={decisionMap} toast={toast} session={session} escalationsOnly focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
-      case "analytics": return <Analytics toast={toast} />;
+      case "triage": return <Triage cases={searchActive ? (searchResults || []) : (cases || [])} casesError={searchActive ? (searchError || casesError) : casesError} casesLoading={!searchActive && cases === null} refresh={refreshAfterCaseChange} selectedUid={selectedUid} setSelectedUid={selectTriageCase} query={query} searchActive={searchActive} searchBusy={searchBusy} toast={toast} onDecision={recordDecision} onNewCase={canRegisterCase ? () => navigate(() => setIntakeOpen(true)) : undefined} permissions={session.permissions || []} canExplainAcuity={canExplainAcuity} canAttachSupportingFiles={canAttachSupportingFiles} presentation={presentation} serverTotal={casesMeta?.total ?? (cases || []).length} hasMore={Boolean(casesMeta?.has_more)} onLoadMore={loadMoreCases} loadingMore={loadingMore} navigationGuard={triageNavigation} />;
+      case "review": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} caseChangeRevision={caseChangeRevision} decisionMap={decisionMap} toast={toast} session={session} focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
+      case "escalations": return <ReviewQueue cases={cases || []} casesError={casesError} refresh={refreshCases} caseChangeRevision={caseChangeRevision} decisionMap={decisionMap} toast={toast} session={session} escalationsOnly focusUid={focusUid} onFocusHandled={() => setFocusUid(null)} onRecordObservations={navItems.includes("triage") ? openTriageObservations : undefined} />;
+      case "analytics": return <Analytics caseChangeRevision={caseChangeRevision} />;
       case "audit": return <AuditLog />;
       case "model": return <ModelPerformance />;
       case "itd": return <Itd identity={identity} onDemoReset={clearClientStateAfterReset} />;
@@ -386,6 +446,7 @@ export default function App() {
           </main>
         </div>
       </div>
+      {intakeOpen && <CaseIntake onClose={() => setIntakeOpen(false)} onCreated={openCreatedCase} />}
       <Toasts toasts={toasts} />
     </>
   );

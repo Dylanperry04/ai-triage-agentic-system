@@ -54,6 +54,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EVENT_PRIORITY = {
     # When an observation update and automatic reassessment share a timestamp,
     # show the nursing observation event before the resulting model run.
+    "case_intake": 0,
     "workflow_rerun": 10,
     "workflow_run": 20,
     "human_review": 30,
@@ -99,9 +100,17 @@ def _source(record: Mapping[str, Any]) -> dict[str, Any]:
 
 def _event_changes(record: Mapping[str, Any]) -> dict[str, tuple[Any, Any]]:
     source = _source(record)
-    raw = source.get("changed_vitals") or record.get("changed_vitals") or []
+    kind = record.get("record_kind")
+    if kind == "workflow_rerun_attempt":
+        return {}
+    if kind == "workflow_state":
+        # A workflow-state snapshot may inherit the preceding follow-up's
+        # values. Only a checklist event carries new measurements here.
+        raw = record.get("changed_vitals") if record.get("reassessment_event") else []
+    else:
+        raw = source.get("changed_vitals") or record.get("changed_vitals") or []
     changes: dict[str, tuple[Any, Any]] = {}
-    for item in raw:
+    for item in raw or []:
         if not isinstance(item, Mapping):
             continue
         field = _text(item.get("field"))
@@ -150,6 +159,10 @@ def build_audit_journey_rows(
         source = _source(record)
         case_uid = _text(record.get("case_uid"))
         state = current_inputs[case_uid] if case_uid else {}
+        if record.get("assessment_application_verified") is False:
+            # Keep attempted model input visible on this row without treating
+            # it as the case input for later events.
+            state = dict(state)
         snapshot = source.get("input_snapshot")
         if isinstance(snapshot, Mapping):
             for field in MODEL_INPUT_COLUMNS:
@@ -162,7 +175,8 @@ def build_audit_journey_rows(
         for field, (_previous, new) in changes.items():
             state[field] = new
 
-        new_complaint = source.get("new_chiefcomplaint")
+        new_complaint = (source.get("new_chiefcomplaint")
+                         if record.get("record_kind") != "workflow_rerun_attempt" else None)
         if new_complaint not in (None, ""):
             state["presenting_complaint"] = new_complaint
 

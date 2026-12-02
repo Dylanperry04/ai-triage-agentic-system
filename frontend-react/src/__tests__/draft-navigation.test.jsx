@@ -2,7 +2,7 @@ import React from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App.jsx";
-import { api, setDemoIdentity } from "../api.js";
+import { api, decisions, setDemoIdentity } from "../api.js";
 import { checklistResponse } from "./mts-fixtures.js";
 
 vi.mock("../api.js", () => ({
@@ -10,8 +10,9 @@ vi.mock("../api.js", () => ({
     authSession: vi.fn(), systemMeta: vi.fn(), listCases: vi.fn(), getCase: vi.fn(),
     notifications: vi.fn(), markNotificationRead: vi.fn(), mtsChecklist: vi.fn(),
     saveMtsChecklist: vi.fn(), ensureAssessment: vi.fn(), workflowQueue: vi.fn(),
+    intakeOptions: vi.fn(), createCase: vi.fn(),
   },
-  decisions: {},
+  decisions: { accept: vi.fn() },
   setDemoIdentity: vi.fn(),
 }));
 
@@ -33,6 +34,7 @@ beforeEach(() => {
   ] });
   api.markNotificationRead.mockResolvedValue({});
   api.workflowQueue.mockResolvedValue({ rows: [] });
+  api.intakeOptions.mockResolvedValue({ can_register: true, complaint_categories: ["CHEST PAIN"] });
   api.ensureAssessment.mockImplementation(async uid => ({ case_uid: uid, workflow_run_id: `run-${uid}`, final_category: "3", ml_prediction_available: true }));
   api.mtsChecklist.mockImplementation(async uid => checklistResponse(uid));
   api.saveMtsChecklist.mockImplementation(async (uid, body) => ({
@@ -43,13 +45,36 @@ beforeEach(() => {
 async function openDraft() {
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
-  const airway = await screen.findByLabelText("Airway compromise");
+  const airway = await screen.findByLabelText("Airway compromise · Present");
   fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
-  fireEvent.change(airway, { target: { value: "present" } });
+  fireEvent.click(airway);
   return airway;
 }
 
 const navigationDialog = () => screen.getByRole("dialog", { name: "Discard unsaved checklist changes?" });
+
+it("automatically replaces the logged assessment after a checklist answer", async () => {
+  api.ensureAssessment.mockResolvedValueOnce({
+    case_uid: "a", workflow_run_id: "run-before", final_category: "3", ml_prediction_available: true,
+  }).mockResolvedValueOnce({
+    case_uid: "a", workflow_run_id: "run-after", final_category: "1", ml_prediction_available: true,
+  });
+  await openDraft();
+  await waitFor(() => expect(api.ensureAssessment.mock.calls).toEqual([["a"], ["a"]]));
+  expect(api.saveMtsChecklist).toHaveBeenCalledOnce();
+  expect(api.saveMtsChecklist.mock.invocationCallOrder[0]).toBeLessThan(api.ensureAssessment.mock.invocationCallOrder[1]);
+  expect(await screen.findByText("Immediate", { exact: true })).toBeTruthy();
+});
+
+it("locks an expired workspace and removes unsaved case data from the screen", async () => {
+  await openDraft();
+  fireEvent(window, new Event("alter:session-expired"));
+  expect(await screen.findByRole("heading", { name: "Session expired" })).toBeTruthy();
+  expect(screen.queryByLabelText("Airway compromise · Present")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Review Queue" })).toBeNull();
+  expect(screen.getByRole("link", { name: "Return to sign-in" }).getAttribute("href")).toBe("/");
+  expect(api.saveMtsChecklist).not.toHaveBeenCalled();
+});
 
 it("keeps a positive draft on keyboard cancellation and guards a browser reload", async () => {
   const airway = await openDraft();
@@ -59,7 +84,7 @@ it("keeps a positive draft on keyboard cancellation and guards a browser reload"
   expect(navigationDialog().contains(document.activeElement)).toBe(true);
   fireEvent.keyDown(document.activeElement, { key: "Escape" });
   expect(document.activeElement).toBe(sidebar);
-  expect(airway.value).toBe("present");
+  expect(airway.getAttribute("aria-pressed")).toBe("true");
   const unload = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(unload);
   expect(unload.defaultPrevented).toBe(true);
@@ -73,28 +98,28 @@ it("waits for a successful save before navigating and keeps a failed draft intac
   fireEvent.click(screen.getByRole("button", { name: "Review Queue" }));
   fireEvent.click(within(navigationDialog()).getByRole("button", { name: "Save and continue" }));
   await screen.findByText(/Could not save the draft/);
-  expect(airway.value).toBe("present");
+  expect(airway.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(within(navigationDialog()).getByRole("button", { name: "Save and continue" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(api.saveMtsChecklist).toHaveBeenLastCalledWith("a", expect.objectContaining({
     expected_revision: null,
     observations: expect.objectContaining({ airway_compromise: expect.objectContaining({ state: "assessed", value: true }) }),
   }));
-  expect(screen.queryByLabelText("Airway compromise")).toBeNull();
-  expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
+  expect(screen.queryByLabelText("Airway compromise · Present")).toBeNull();
+  expect(api.ensureAssessment.mock.calls).toEqual([["a"], ["a"]]);
 });
 
 it("keeps a searched-out draft and requires confirmation for notifications and sign-out", async () => {
   const airway = await openDraft();
   fireEvent.change(screen.getByPlaceholderText("Search by complaint, patient, or stay..."), { target: { value: "case b" } });
   await waitFor(() => expect(screen.queryByRole("button", { name: "Open Case a" })).toBeNull());
-  expect(airway.value).toBe("present");
+  expect(airway.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByTitle("Notifications"));
   fireEvent.click(await screen.findByRole("button", { name: "Open case" }));
   await screen.findByRole("dialog");
   fireEvent.click(within(navigationDialog()).getByRole("button", { name: "Keep editing" }));
   expect(api.markNotificationRead).not.toHaveBeenCalled();
-  expect(airway.value).toBe("present");
+  expect(airway.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByTitle("Sign out"));
   expect(setDemoIdentity).not.toHaveBeenCalled();
   fireEvent.click(within(navigationDialog()).getByRole("button", { name: "Discard and leave" }));
@@ -112,6 +137,73 @@ it("opens an active case's notification without discarding or re-saving its draf
   fireEvent.click(await screen.findByRole("button", { name: "Open case" }));
   await waitFor(() => expect(api.markNotificationRead).toHaveBeenCalledWith("notice-a"));
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(airway.value).toBe("present");
+  expect(airway.getAttribute("aria-pressed")).toBe("true");
   expect(api.saveMtsChecklist).not.toHaveBeenCalled();
+});
+
+it("removes a confirmed case immediately and opens it from the review queue", async () => {
+  api.authSession.mockResolvedValue({
+    authenticated: true, roles: ["triage_nurse"], visible_tabs: ["triage_review", "review_queue"],
+    permissions: ["can_view_case", "can_view_workflow_queue", "can_run_triage_assessment", "can_accept_acuity"],
+  });
+  api.ensureAssessment.mockResolvedValueOnce({
+    case_uid: "a", workflow_run_id: "run-a", final_category: "3", ml_prediction_available: true,
+    mts_assessment: { assessment_complete: true },
+  });
+  const savedState = { case_status: "reviewed", review_status: "accepted_as_presented", assigned_acuity: 3, state_revision: 2 };
+  decisions.accept.mockResolvedValue({ case_uid: "a", workflow_state: savedState });
+  api.listCases.mockResolvedValueOnce({ cases: caseRows }).mockReturnValueOnce(new Promise(() => {}));
+  api.workflowQueue.mockResolvedValue({ rows: [{ case_uid: "a", ...savedState }] });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
+  const confirm = await screen.findByRole("button", { name: "Confirm Acuity 3" });
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Open Case a" })).toBeNull());
+  expect(screen.getByRole("button", { name: "Open Case b" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Review Queue" }));
+  expect(await screen.findByRole("button", { name: "Open Case a" })).toBeTruthy();
+});
+
+it("refreshes the review queue if confirmation finishes after navigation", async () => {
+  api.authSession.mockResolvedValue({
+    authenticated: true, roles: ["triage_nurse"], visible_tabs: ["triage_review", "review_queue"],
+    permissions: ["can_view_case", "can_view_workflow_queue", "can_run_triage_assessment", "can_accept_acuity"],
+  });
+  api.ensureAssessment.mockResolvedValueOnce({
+    case_uid: "a", workflow_run_id: "run-a", final_category: "3", ml_prediction_available: true,
+    mts_assessment: { assessment_complete: true },
+  });
+  const state = { case_status: "reviewed", review_status: "accepted_as_presented", assigned_acuity: 3 };
+  let save;
+  decisions.accept.mockReturnValue(new Promise(resolve => { save = resolve; }));
+  api.workflowQueue.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [{ case_uid: "a", ...state }] });
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm Acuity 3" }));
+  fireEvent.click(screen.getByRole("button", { name: "Review Queue" }));
+  await waitFor(() => expect(api.workflowQueue).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole("button", { name: "Open Case a" })).toBeNull();
+  save({ case_uid: "a", workflow_state: state });
+  expect(await screen.findByRole("button", { name: "Open Case a" })).toBeTruthy();
+  expect(api.workflowQueue).toHaveBeenCalledTimes(2);
+});
+
+it("opens and assesses the newly saved case rather than a preloaded case", async () => {
+  const entered = { case_uid: "new-case", patient_display_label: "Entered Case", triage: { chiefcomplaint: "Chest pain", heartrate: 84 }, record_origin: "staff_entered" };
+  api.createCase.mockResolvedValue(entered);
+  api.listCases.mockResolvedValueOnce({ cases: caseRows }).mockResolvedValueOnce({ cases: [entered, ...caseRows] });
+  api.getCase.mockImplementation(async uid => [entered, ...caseRows].find(row => row.case_uid === uid));
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
+  fireEvent.click(await screen.findByRole("button", { name: "New case" }));
+  const form = await screen.findByRole("dialog", { name: "New case" });
+  fireEvent.change(within(form).getByLabelText("Presenting complaint"), { target: { value: "Chest pain" } });
+  fireEvent.change(within(form).getByLabelText("Age (years)"), { target: { value: "48" } });
+  fireEvent.click(within(form).getByRole("button", { name: "Create case" }));
+  await waitFor(() => expect(api.createCase).toHaveBeenCalledWith(expect.objectContaining({ chiefcomplaint: "Chest pain", age: 48 })));
+  expect(await screen.findByText("Staff-entered case")).toBeTruthy();
+  await waitFor(() => expect(api.ensureAssessment).toHaveBeenLastCalledWith("new-case"));
 });

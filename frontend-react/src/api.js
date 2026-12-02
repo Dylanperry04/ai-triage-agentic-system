@@ -18,6 +18,14 @@ export class ApiError extends Error {
   constructor(status, detail) { super(detail || `HTTP ${status}`); this.status = status; this.detail = detail; }
 }
 
+function requireCurrentSession(response) {
+  const redirectedToSignIn = response.redirected
+    && (response.headers.get("content-type") || "").includes("text/html");
+  if (response.status !== 401 && !redirectedToSignIn) return;
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("alter:session-expired"));
+  throw new ApiError(401, "Session expired. Sign in again to continue.");
+}
+
 async function request(method, path, body) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -29,6 +37,7 @@ async function request(method, path, body) {
   try {
     resp = await fetch(path, {
       method, headers, credentials: "same-origin", signal: controller?.signal,
+      ...(method === "GET" ? { cache: "no-store" } : {}),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (e) {
@@ -39,6 +48,7 @@ async function request(method, path, body) {
   } finally {
     if (timeout) clearTimeout(timeout);
   }
+  requireCurrentSession(resp);
   const ctype = resp.headers.get("content-type") || "";
   const payload = ctype.includes("json") ? await resp.json().catch(() => null) : await resp.text();
   if (!resp.ok) {
@@ -68,6 +78,7 @@ async function uploadFile(path, file) {
   } finally {
     if (timeout) clearTimeout(timeout);
   }
+  requireCurrentSession(resp);
   const ctype = resp.headers.get("content-type") || "";
   const payload = ctype.includes("json") ? await resp.json().catch(() => null) : await resp.text();
   if (!resp.ok) {
@@ -81,6 +92,7 @@ async function downloadFile(path, fallbackFilename = "download.csv", mediaType =
   if (demoRole) headers["X-Demo-Role"] = demoRole;
   if (demoUser) headers["X-Demo-User"] = demoUser;
   const resp = await fetch(path, { method: "GET", headers, credentials: "same-origin" });
+  requireCurrentSession(resp);
   if (!resp.ok) {
     const payload = await resp.json().catch(() => null);
     throw new ApiError(resp.status, payload?.detail || resp.statusText);
@@ -182,6 +194,8 @@ export const api = {
      default (see _require_patient_explanation_route_enabled), so no explain
      helper exists here by design. */
   followupCase: (uid, body) => post(`/cases/${encodeURIComponent(uid)}/followups`, body),
+  intakeOptions: () => get("/case-intake/options"),
+  createCase: (body) => post("/case-intake/cases", body),
   /* Clinician-facing explanation of THIS case's acuity. Internal validation
      turns are never returned to the UI; only the concise ExplanationAgent
      summary is exposed. Returns { status, final_explanation, safety_failures }.

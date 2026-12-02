@@ -58,6 +58,26 @@ describe("operational tool audit", () => {
 });
 
 describe("complete audit journey export", () => {
+  it("opens one patient's full history in chronological order", async () => {
+    api.auditDashboard.mockResolvedValueOnce({
+      count: 1, matched: 1,
+      entries: [{ case_uid: "uhl~case-a", display_identifier: "UHL Case 1", timestamp_utc: "2026-09-01T10:03:42Z" }],
+    }).mockResolvedValueOnce({
+      count: 2, matched: 2,
+      entries: [
+        { case_uid: "uhl~case-a", action_type: "confirmed", timestamp_utc: "2026-09-01T10:03:42Z" },
+        { case_uid: "uhl~case-a", action_type: "case_registered", timestamp_utc: "2026-09-01T10:01:13Z" },
+      ],
+    });
+    render(<AuditLog />);
+    fireEvent.click(await screen.findByRole("button", { name: /view patient journey for/i }));
+    await screen.findByText("case registered");
+    expect(api.auditDashboard).toHaveBeenLastCalledWith({ case_uid: "uhl~case-a", limit: 5000 });
+    const times = screen.getAllByText(/2026-09-01 .* UTC/).map((row) => row.textContent);
+    expect(times).toEqual(["2026-09-01 10:01:13 UTC", "2026-09-01 10:03:42 UTC"]);
+    expect(screen.getByText(/earliest first/)).toBeTruthy();
+  });
+
   it("downloads the server-generated unpaged journey with active filters", async () => {
     const originalCreate = URL.createObjectURL;
     const originalRevoke = URL.revokeObjectURL;

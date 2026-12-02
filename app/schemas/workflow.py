@@ -53,6 +53,7 @@ class SafetyReviewResult(BaseModel):
 
 
 class MLPredictionResult(BaseModel):
+    prediction_input_guidance: Optional[str] = None
     """
     Output of the ML research prediction layer.
 

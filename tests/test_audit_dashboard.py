@@ -186,3 +186,77 @@ def test_dashboard_handles_empty_logs():
     assert payload["count"] == 0
     assert payload["aggregations"]["summary"]["total_entries"] == 0
     assert payload["entries"] == []
+
+
+def test_historical_checklist_provenance_recovers_only_observed_vital():
+    case = "older-case"
+    initial_at = "2026-07-04T11:00:00+00:00"
+    observed_at = "2026-07-04T11:05:00+00:00"
+    assessed_at = "2026-07-04T11:06:00+00:00"
+    states = [
+        {"case_uid": case, "last_action": "ASSESSMENT_RUN", "updated_at_utc": assessed_at,
+         "mts_checklist_revision": "revision-1", "latest_workflow_run_id": "run-2",
+         "latest_system_acuity": 2, "latest_assessment_at": assessed_at},
+        {"case_uid": case, "last_action": "MTS_CHECKLIST_RECORDED", "updated_at_utc": observed_at,
+         "mts_checklist_revision": "revision-1", "last_vitals_updated_at": observed_at,
+         "latest_triage_updates": {"heartrate": 110, "sbp": 130},
+         "observation_provenance": {"heartrate": {"observed_at": observed_at}, "sbp": {"observed_at": initial_at}}},
+        {"case_uid": case, "last_action": "ASSESSMENT_RUN", "updated_at_utc": initial_at,
+         "latest_triage_updates": {"heartrate": 85, "sbp": 130}, "latest_workflow_run_id": "run-1",
+         "latest_system_acuity": 3, "latest_assessment_at": initial_at},
+    ]
+    records = normalise_audit_records(workflow_states=states)
+    trend = aggregate_audit_dashboard(records)["patient_trends"][0]
+    assert trend["reassessment_count"] == 1
+    assert trend["latest_direction"] == "deteriorating"
+    assert trend["events"][0]["changed_vitals"] == [{"field": "heartrate", "previous": 85.0, "new": 110.0}]
+    assert trend["advisory_acuity_series"][-1]["timestamp_utc"] == assessed_at
+
+
+def test_trends_use_recorded_intake_baselines_and_count_distinct_reassessments():
+    case = "uhl~case-one"
+    initial_at = "2026-07-04T11:00:00+00:00"
+    first_at, second_at, third_at = ("2026-07-04T11:10:00+00:00", "2026-07-04T11:20:00+00:00", "2026-07-04T11:30:00+00:00")
+    intake = {
+        "case_uid": case,
+        "audit_metadata": {"submitted_at_utc": initial_at},
+        "triage": {"temperature": 37, "temperature_unit": "C", "heartrate": 80, "o2sat": 97,
+                   "resprate": 17, "pain": 0, "sbp": 120, "dbp": 80},
+    }
+    measurement = {"field": "heartrate", "previous": 80, "new": 80}
+    first = {"workflow_run_id": "assessment-1", "rerun_id": "rerun-1", "case_uid": case, "timestamp_utc": first_at,
+             "changed_vitals": [measurement], "previous_final_acuity": 3, "new_final_acuity": 3, "movement": "NO_CHANGE"}
+    second = {**first, "workflow_run_id": "assessment-2", "rerun_id": "rerun-2", "timestamp_utc": second_at}
+    notes = {**first, "workflow_run_id": "assessment-3", "rerun_id": "rerun-3", "timestamp_utc": third_at,
+             "changed_vitals": [], "changed_fields": ["clinician_supplied_context"]}
+    history = normalise_audit_records(
+        case_intakes=[intake],
+        workflow_reruns=[first, dict(first), second, notes],
+        workflow_states=[{"case_uid": case, "latest_workflow_run_id": row["workflow_run_id"], "updated_at_utc": row["timestamp_utc"]}
+                         for row in [first, second, notes]],
+    )
+    trend = aggregate_audit_dashboard(history)["patient_trends"][0]
+    assert trend["reassessment_count"] == 2  # two genuine repeat observations with the same measured value
+    traces = {item["field"]: item["points"] for item in trend["vital_series"]}
+    assert len(traces) == 7
+    assert [point["timestamp_utc"] for point in traces["heartrate"]] == [initial_at, first_at, second_at]
+    assert traces["temperature"] == [{"sequence": 0, "timestamp_utc": initial_at, "value": 98.6, "point_type": "initial_observations"}]
+    assert [point["sequence"] for point in traces["pain"]] == [0]
+    assert len([row for row in history if row["record_kind"] == "workflow_rerun"]) == 4  # retain raw audit rows
+
+
+def test_trends_show_initial_entered_vitals_before_first_reassessment():
+    initial_at = "2026-07-04T11:00:00+00:00"
+    run_at = "2026-07-04T11:01:00+00:00"
+    case = "uhl~initial"
+    history = normalise_audit_records(
+        case_intakes=[{"case_uid": case, "audit_metadata": {"submitted_at_utc": initial_at},
+                       "triage": {"heartrate": 90, "resprate": "NaN", "o2sat": True}}],
+        workflow_runs=[{"case_uid": case, "timestamp_utc": run_at, "final_acuity": 2}],
+    )
+    dashboard = aggregate_audit_dashboard(history)
+    trend = dashboard["patient_trends"][0]
+    assert trend["reassessment_count"] == dashboard["patient_trend_summary"]["patients_with_reassessments"] == 0
+    assert trend["advisory_acuity_series"][0]["timestamp_utc"] == run_at
+    assert len(trend["vital_series"]) == 1
+    assert trend["vital_series"][0]["points"][0]["timestamp_utc"] == initial_at

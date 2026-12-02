@@ -19,6 +19,28 @@ MEASURED_DISCRIMINATOR_FIELDS = {
     "warm": ("temperature",),
 }
 
+PAIN_SEVERITY_FINDINGS = {"severe_pain", "moderate_pain", "recent_mild_pain"}
+NESTED_FINDINGS = {
+    "vomiting": {"persistent_vomiting", "vomiting_blood"},
+    "deformity": {"gross_deformity"},
+    "warm": {"hot", "very_hot"},
+    "hot": {"very_hot"},
+}
+
+
+def _related_finding_conflicts(observations):
+    """Keep earlier inconsistent answers readable without completing the checklist."""
+    present = {key for key, observation in observations.items()
+               if observation["state"] == "assessed" and observation["value"] is True}
+    pain_levels = present & PAIN_SEVERITY_FINDINGS
+    conflicts = pain_levels if len(pain_levels) > 1 else set()
+    for broader_id, narrower_ids in NESTED_FINDINGS.items():
+        broader = observations.get(broader_id) or {}
+        matched = present & narrower_ids
+        if broader.get("state") == "assessed" and broader.get("value") is False and matched:
+            conflicts.update({broader_id, *matched})
+    return conflicts
+
 
 def _measured_predicate(rule_id, observations):
     """Only actually assessed measurements, with the book's required context.
@@ -49,8 +71,8 @@ def _measured_predicate(rule_id, observations):
     return None, None
 
 
-def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None) -> dict:
-    proposed = propose_flowchart(complaint)
+def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None, *, model_complaint_category=None) -> dict:
+    proposed = propose_flowchart(complaint, model_complaint_category=model_complaint_category)
     # The catalog hash binds the complete publisher/ISBN metadata. The audit
     # snapshot uses non-identifying bibliographic fields, compatible with the
     # existing raw-name/long-number redaction policy.
@@ -64,6 +86,7 @@ def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None
         return {**base, "status": "awaiting_nurse_checklist"}
     chart = CHARTS[checklist.flowchart_id]
     observed = checklist.model_dump(mode="json")["observations"]
+    related_conflicts = _related_finding_conflicts(observed)
     rows = []
     for rule in chart["rules"]:
         observation = observed.get(rule["id"], {"state": "not_assessed", "value": None, "note": ""})
@@ -82,9 +105,10 @@ def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None
             outcome = "not_applicable"
         rows.append({**rule, "outcome": outcome, "observation": observation,
                      "evaluation_method": "assessed_measurement_and_nursing_finding" if automatic is not None else "explicit_nursing_finding",
-                     "measurement_criterion": criterion, "measurement_finding_conflict": conflict})
+                     "measurement_criterion": criterion, "measurement_finding_conflict": conflict,
+                     "related_findings_conflict": rule["id"] in related_conflicts})
     matched = [r for r in rows if r["outcome"] == "matched"]
-    conflicts = [r["id"] for r in rows if r.get("measurement_finding_conflict")]
+    conflicts = [r["id"] for r in rows if r["measurement_finding_conflict"] or r["related_findings_conflict"]]
     # The chart is ordered both across and within urgency bands. A known
     # positive supplies an urgency floor immediately, but an earlier unknown
     # finding can still change which rule determines the completed category.
@@ -93,7 +117,12 @@ def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None
     preceding = rows[:rows.index(first_match)] if first_match else rows
     unresolved_rows = [r for r in preceding if r["outcome"] == "unknown"]
     unresolved = [r["id"] for r in unresolved_rows]
-    if conflicts:
+    blood_outside_chart = checklist.vomiting_pattern == "blood" and not any(
+        row["id"] == "vomiting_blood" for row in rows
+    )
+    if blood_outside_chart:
+        priority, status = None, "vomiting_blood_requires_flowchart_review"
+    elif conflicts:
         priority, status = None, "conflicting_observations_require_resolution"
     elif unresolved and (candidate is None or any(r["priority"] < candidate for r in unresolved_rows)):
         priority, status = None, "incomplete_higher_priority_observations"
@@ -118,6 +147,7 @@ def evaluate_mts_checklist(checklist: MTSChecklist | None, complaint: str | None
             "unresolved_earlier_discriminators": unresolved if first_match else [],
             "assessment_complete": priority is not None,
             "observations": observed, "notes": checklist.notes,
+            "vomiting_pattern": checklist.vomiting_pattern,
             "conflicting_observations": conflicts,
             "evidence": [{"discriminator_id": r["id"], "observation": r["observation"],
                           "measurement_criterion": r.get("measurement_criterion"),

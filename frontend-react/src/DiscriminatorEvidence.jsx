@@ -34,9 +34,9 @@ export default function DiscriminatorEvidence({ evidence }) {
   const policy = evidence?.model_policy || {};
   const thresholdApplied = policy.type === "modal_with_urgent_class_threshold"
     && policy.changed_prediction === true && policy.ml_acuity < policy.modal_acuity;
-  return <section aria-label="Discriminators and decision evidence" style={{ marginTop: 18, paddingTop: 14, borderTop: `1px solid ${T.borderSoft}`, fontSize: 12 }}>
-    <Eyebrow>Discriminators &amp; decision evidence</Eyebrow>
-    {!available ? <p>Discriminator evidence was not recorded for this assessment. Run a new assessment to view it.</p> : <>
+  return <section aria-label="Vital safety checks" style={{ marginTop: 12, paddingTop: 10, borderTop: `1px solid ${T.borderSoft}`, fontSize: 12 }}>
+    {!available ? <p>Discriminator evidence was not recorded for this assessment.</p> : <>
+      {matched.length > 0 && <Eyebrow>Vital safety checks</Eyebrow>}
       {decisive.length > 0 && <>
         <strong>Changed the recommendation to {acuityLabel(evidence.safety_floor_acuity)}</strong>
         <ul style={{ paddingLeft: 18, marginTop: 4 }}>{decisive.map((rule) => <Rule key={rule.code} rule={rule} />)}</ul>
@@ -44,15 +44,13 @@ export default function DiscriminatorEvidence({ evidence }) {
       {other.length > 0 && <>
         <ul style={{ paddingLeft: 18, marginTop: 4 }}>{other.map((rule) => <Rule key={rule.code} rule={rule} />)}</ul>
       </>}
-      {!matched.length && <p>No measured vital triggered these safety thresholds. This does not rule out other clinical risks.</p>}
-      {missing.length > 0 && <p style={{ color: "#8A4B00" }}>Not assessed: {missing.map((field) => observationLabel[field] || field).join(", ")}. Missing observations are not negative findings.</p>}
+      {missing.length > 0 && <p style={{ color: "#8A4B00" }}>Vitals awaiting input · {missing.map((field) => observationLabel[field] || field).join(", ")}</p>}
       {thresholdApplied && <p style={{ lineHeight: 1.5 }}>
         Threshold rule raised the model estimate from {acuityLabel(policy.modal_acuity)} to {acuityLabel(policy.ml_acuity)}: {acuityLabel(policy.ml_acuity)} probability met {Number(policy.threshold) * 100}%.
       </p>}
       <details>
         <summary style={{ cursor: "pointer", color: T.green700, fontWeight: 650 }}>All evaluated safety checks ({evaluated.length})</summary>
         <ul style={{ paddingLeft: 18 }}>{evaluated.map((rule) => <Rule key={rule.code} rule={rule} showStatus />)}</ul>
-        <div style={{ color: T.grey500, overflowWrap: "anywhere" }}>Rule version: {evidence.rule_version || "unavailable"}</div>
       </details>
     </>}
   </section>;

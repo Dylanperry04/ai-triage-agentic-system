@@ -54,6 +54,7 @@ class TriageSource(_VitalInputModel):
     pain: Optional[str] = None
     pain_raw: Optional[str] = None
     chiefcomplaint: Optional[str] = None
+    model_complaint_category: Optional[str] = None
 
     # Kaggle KTAS triage-time fields
     age: Optional[float] = None
@@ -147,6 +148,7 @@ class TriageTimeInput(_VitalInputModel):
     mental_label: Optional[str] = None
 
     chiefcomplaint: Optional[str] = None
+    model_complaint_category: Optional[str] = None
     temperature: Optional[float] = None
     temperature_unit: str = "F"
     heartrate: Optional[float] = None
@@ -230,6 +232,7 @@ class EDTriageCase(BaseModel):
             mental_code=tr.mental_code if tr else None,
             mental_label=tr.mental_label if tr else None,
             chiefcomplaint=tr.chiefcomplaint if tr else None,
+            model_complaint_category=tr.model_complaint_category if tr else None,
             temperature=tr.temperature if tr else None,
             temperature_unit=tr.temperature_unit if tr else "F",
             heartrate=tr.heartrate if tr else None,

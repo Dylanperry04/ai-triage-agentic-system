@@ -1,11 +1,71 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { PieChart, Pie, Cell, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, LineChart, Line } from "recharts";
-import { ChevronRight, X } from "lucide-react";
+import { Check, ChevronRight, X } from "lucide-react";
 import { T, MTS, priorityFromCategory, catOf, acuityLabel, patientWithEncounter } from "../theme.js";
-import { Card, Eyebrow, EmptyState, ErrorNote, Spinner } from "../atoms.jsx";
+import { Btn, Card, Eyebrow, EmptyState, ErrorNote, Spinner } from "../atoms.jsx";
 import { api } from "../api.js";
 
 const RANGES = { "Today": 1, "7 days": 7, "30 days": 30, "90 days": 90 };
+const TREND_CHARTS = [
+  { field: "acuity", label: "Acuity" },
+  { field: "heartrate", label: "Heart rate", unit: "bpm" },
+  { field: "resprate", label: "Respiratory rate", unit: "/min" },
+  { field: "o2sat", label: "SpO₂", unit: "%" },
+  { field: "sbp", label: "Systolic BP", unit: "mmHg" },
+  { field: "dbp", label: "Diastolic BP", unit: "mmHg" },
+  { field: "temperature", label: "Temperature", unit: "°C" },
+  { field: "pain", label: "Pain score", unit: "/10" },
+];
+const TREND_TIME = new Intl.DateTimeFormat("en-IE", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Dublin",
+});
+const trendCaseLabel = (row) => row.encounter_display_label?.replace(/^Stay\s+/i, "")
+  || row.case_uid.split("~").at(-1).slice(0, 12).toUpperCase();
+const trendSequence = (sequence) => sequence === 0 ? "Initial" : String(sequence);
+
+function TrendChart({ chart, trend }) {
+  const isAcuity = chart.field === "acuity";
+  const points = isAcuity
+    ? trend.advisory_acuity_series || []
+    : (trend.vital_series || []).find((series) => series.field === chart.field)?.points || [];
+  const data = points.map((point) => ({
+    ...point,
+    value: isAcuity ? point.acuity : chart.field === "temperature" && point.value != null
+      ? Number(((point.value - 32) * 5 / 9).toFixed(2)) : point.value,
+  }));
+  const latest = data.at(-1)?.value;
+  const formatValue = (value) => isAcuity ? acuityLabel(value) : `${value} ${chart.unit}`;
+  const formatTime = (sequence, payload) => {
+    const point = payload?.[0]?.payload;
+    const recorded = point?.timestamp_utc;
+    const tick = point?.point_type === "previous" ? "Previous reading" : sequence === 0 ? "Initial" : `Reassessment ${sequence}`;
+    const time = recorded ? Date.parse(recorded) : NaN;
+    return Number.isFinite(time) ? `${tick} · ${TREND_TIME.format(time)}` : tick;
+  };
+  return (
+    <figure aria-label={chart.label} style={{ margin: 0, minWidth: 0, padding: "10px 12px 4px", border: `1px solid ${T.borderSoft}`, borderRadius: 10 }}>
+      <figcaption style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <Eyebrow>{chart.label}{chart.unit && ` (${chart.unit})`}</Eyebrow>
+        {data.length > 0 && <strong style={{ fontFamily: T.mono, fontSize: 13 }}>{latest == null ? "Unavailable" : formatValue(latest)}</strong>}
+      </figcaption>
+      {data.some((point) => point.value != null) ? <div style={{ height: 167 }}>
+        <ResponsiveContainer>
+          <LineChart accessibilityLayer data={data} margin={{ left: -9, right: 12, top: 12, bottom: 1 }}>
+            <CartesianGrid stroke={T.borderSoft} vertical={false} />
+            <XAxis type="number" dataKey="sequence" domain={[0, Math.max(1, trend.reassessment_count)]}
+              allowDecimals={false} tickFormatter={trendSequence} tick={{ fontSize: 11 }} />
+            <YAxis domain={isAcuity ? [1, 5] : ["auto", "auto"]} ticks={isAcuity ? [1, 2, 3, 4, 5] : undefined}
+              reversed={isAcuity} allowDecimals={!isAcuity} tick={{ fontSize: 11 }} />
+            <Tooltip formatter={(value) => [formatValue(value), chart.label]} labelFormatter={formatTime} />
+            <Line type="linear" dataKey="value" stroke={isAcuity ? T.green700 : T.blue} strokeWidth={2.25}
+              isAnimationActive={false} dot={{ r: 3 }} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div> : <EmptyState>{isAcuity ? "No acuity recorded." : "No readings recorded."}</EmptyState>}
+    </figure>
+  );
+}
+
 const KPI = ({ label, value, accent }) => (
   <Card style={{ padding: "13px 15px", borderTop: `3px solid ${accent || T.green500}` }}>
     <Eyebrow>{label}</Eyebrow>
@@ -13,23 +73,31 @@ const KPI = ({ label, value, accent }) => (
   </Card>
 );
 
-export default function Analytics() {
+export default function Analytics({ caseChangeRevision }) {
   const [range, setRange] = useState("7 days");
   const [drillCat, setDrillCat] = useState(null);   // CANONICAL acuity int 1-5 (the API filter is typed int)
   const [drillRole, setDrillRole] = useState(null); // reviewer role id
   const [base, setBase] = useState(null);           // unfiltered window query (for donut + KPIs)
   const [drilled, setDrilled] = useState(null);     // server-filtered query for the drill panels
   const [err, setErr] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+  const [lastLoadedAt, setLastLoadedAt] = useState("");
   const [trendCaseUid, setTrendCaseUid] = useState("");
-  const [trendVital, setTrendVital] = useState("");
+  const [hiddenCharts, setHiddenCharts] = useState([]);
+  const toggleChart = (field) => setHiddenCharts((current) => current.includes(field)
+    ? current.filter((value) => value !== field) : [...current, field]);
 
-  const startUtc = useMemo(() => { const d = new Date(); d.setUTCDate(d.getUTCDate() - RANGES[range]); return d.toISOString(); }, [range]);
+  const startUtc = useMemo(() => { const d = new Date(); d.setUTCDate(d.getUTCDate() - RANGES[range]); return d.toISOString(); }, [range, refresh, caseChangeRevision]);
 
   useEffect(() => {
-    let dead = false; setBase(null); setErr(null); setDrillCat(null); setDrillRole(null);
-    api.auditDashboard({ limit: 2000, start_utc: startUtc }).then((r) => !dead && setBase(r)).catch((e) => !dead && setErr(e.detail || e.message));
+    let dead = false; setBase(null); setErr(null);
+    api.auditDashboard({ limit: 2000, start_utc: startUtc }).then((r) => {
+      if (dead) return;
+      setBase(r);
+      setLastLoadedAt(new Date().toISOString());
+    }).catch((e) => !dead && setErr(e.detail || e.message));
     return () => { dead = true; };
-  }, [startUtc]);
+  }, [startUtc, refresh, caseChangeRevision]);
 
   useEffect(() => {
     let dead = false;
@@ -42,7 +110,7 @@ export default function Analytics() {
       .then((r) => !dead && setDrilled(r))
       .catch((e) => { if (!dead) { setDrilled(null); setDrillCat(null); setDrillRole(null); setErr(`Drill-down failed: ${e.detail || e.message}`); } });
     return () => { dead = true; };
-  }, [drillCat, drillRole, startUtc]);
+  }, [drillCat, drillRole, startUtc, refresh, caseChangeRevision]);
 
   const active = drilled || base;
   const s = base?.aggregations?.summary || {};
@@ -83,19 +151,7 @@ export default function Analytics() {
     }), [active]);
   const escWork = base?.aggregations?.escalation_worklist || [];
   const patientTrends = base?.aggregations?.patient_trends || [];
-  const trendSummary = base?.aggregations?.patient_trend_summary || {};
   const selectedTrend = patientTrends.find((row) => row.case_uid === trendCaseUid) || patientTrends[0] || null;
-  const selectedVital = selectedTrend?.vital_series?.find((row) => row.field === trendVital) || selectedTrend?.vital_series?.[0] || null;
-
-  useEffect(() => {
-    if (!patientTrends.length) { setTrendCaseUid(""); return; }
-    if (!patientTrends.some((row) => row.case_uid === trendCaseUid)) setTrendCaseUid(patientTrends[0].case_uid);
-  }, [base, trendCaseUid]);
-  useEffect(() => {
-    const series = selectedTrend?.vital_series || [];
-    if (!series.length) { setTrendVital(""); return; }
-    if (!series.some((row) => row.field === trendVital)) setTrendVital(series[0].field);
-  }, [selectedTrend?.case_uid, trendVital]);
 
   const clearDrill = () => { setDrillCat(null); setDrillRole(null); };
 
@@ -104,11 +160,12 @@ export default function Analytics() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
         <div>
           <div style={{ fontSize: 19, fontWeight: 700 }}>Service analytics</div>
-          <div style={{ fontSize: 13, color: T.slate, marginTop: 2 }}>Live from the backend audit evidence. Click an acuity or a role to drill down.</div>
+          {base && <div style={{ fontSize: 12, color: T.slate, marginTop: 4 }}>Last refreshed <time dateTime={lastLoadedAt}>{lastLoadedAt && new Date(lastLoadedAt).toLocaleTimeString()}</time></div>}
         </div>
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <Btn kind="quiet" onClick={() => setRefresh(n => n + 1)} disabled={!base && !err}>Refresh analytics</Btn>
           {Object.keys(RANGES).map((r) => (
-            <button key={r} onClick={() => setRange(r)} style={{ fontFamily: T.font, fontSize: 12.5, fontWeight: 700, padding: "7px 14px", borderRadius: 999, cursor: "pointer", border: `1px solid ${range === r ? T.green700 : T.border}`, background: range === r ? T.green700 : T.surface, color: range === r ? "#fff" : T.ink }}>{r}</button>
+            <button key={r} onClick={() => { if (r !== range) { clearDrill(); setRange(r); } }} style={{ fontFamily: T.font, fontSize: 12.5, fontWeight: 700, padding: "7px 14px", borderRadius: 999, cursor: "pointer", border: `1px solid ${range === r ? T.green700 : T.border}`, background: range === r ? T.green700 : T.surface, color: range === r ? "#fff" : T.ink }}>{r}</button>
           ))}
         </div>
       </div>
@@ -132,36 +189,33 @@ export default function Analytics() {
             <KPI label="Overdue vitals alerts" value={s.overdue_vitals_alerts} accent="#8A4B00" />
           </div>
           <Card style={{ padding: 16, marginTop: 14 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
-              <div>
-                <div style={{ fontSize: 16, fontWeight: 800 }}>Patient observation and advisory trends</div>
-                <div style={{ fontSize: 12.5, color: T.slate, marginTop: 3 }}>Reconstructed from timestamped reassessment audit records. Lower acuity numbers mean a more urgent model estimate.</div>
+            <h2 style={{ margin: 0, fontSize: 16 }}>Patient trends</h2>
+            {!selectedTrend ? <EmptyState>No recorded observations or reassessments in this period.</EmptyState> : <>
+              <div style={{ display: "flex", alignItems: "baseline", gap: 12, marginTop: 12, flexWrap: "wrap", fontSize: 13 }}>
+                <label style={{ display: "inline-flex", alignItems: "baseline", gap: 8, fontWeight: 600 }}>
+                  Stay ID
+                  <select value={selectedTrend.case_uid} onChange={(event) => setTrendCaseUid(event.target.value)} style={{ minWidth: 165, fontFamily: T.font, fontSize: 13, padding: "8px 10px", borderRadius: 8, border: `1px solid ${T.border}`, background: T.surface }}>
+                    {patientTrends.map((row) => <option key={row.case_uid} value={row.case_uid}>{trendCaseLabel(row)}</option>)}
+                  </select>
+                </label>
+                <span style={{ color: T.slate, fontWeight: 400 }}>{selectedTrend.reassessment_count} reassessment{selectedTrend.reassessment_count === 1 ? "" : "s"}</span>
               </div>
-              <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
-                {[["Improving", trendSummary.improving, "#2E7D32"], ["Deteriorating", trendSummary.deteriorating, T.red], ["Unchanged", trendSummary.unchanged, T.blue], ["Insufficient data", trendSummary.insufficient_data, T.grey500]].map(([label, value, colour]) => <span key={label} style={{ fontSize: 11.5, fontWeight: 700, color: colour, background: "#F5F7F7", border: `1px solid ${T.borderSoft}`, borderRadius: 999, padding: "4px 8px" }}>{label}: {value || 0}</span>)}
+              <div role="group" aria-label="Trend charts" style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "10px 0 12px" }}>
+                {TREND_CHARTS.map(({ field, label }) => {
+                  const visible = !hiddenCharts.includes(field);
+                  return <button key={field} type="button" aria-pressed={visible} onClick={() => toggleChart(field)}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", fontFamily: T.font, fontSize: 12, fontWeight: 650, padding: "5px 9px", borderRadius: 7, border: `1px solid ${visible ? T.green700 : T.border}`, background: visible ? T.green700 : T.surface, color: visible ? "#fff" : T.slate }}>
+                    {visible && <Check size={12} aria-hidden="true" />}{label}
+                  </button>;
+                })}
+                {hiddenCharts.length > 0 && <Btn kind="quiet" onClick={() => setHiddenCharts([])}>Show all</Btn>}
               </div>
-            </div>
-            {!selectedTrend ? <EmptyState>No reassessment history exists in this time window yet. Trends appear after a Triage Nurse records repeat observations.</EmptyState> : <>
-              <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
-                <select aria-label="Patient trend" value={selectedTrend.case_uid} onChange={(e) => setTrendCaseUid(e.target.value)} style={{ minWidth: 260, flex: 1, fontFamily: T.font, fontSize: 13, padding: "8px 10px", borderRadius: 8, border: `1px solid ${T.border}`, background: T.surface }}>
-                  {patientTrends.map((row) => <option key={row.case_uid} value={row.case_uid}>{patientWithEncounter(row)} · {row.reassessment_count} reassessment{row.reassessment_count === 1 ? "" : "s"}</option>)}
-                </select>
-                <select aria-label="Vital trend" value={selectedVital?.field || ""} onChange={(e) => setTrendVital(e.target.value)} disabled={!selectedTrend.vital_series?.length} style={{ minWidth: 190, fontFamily: T.font, fontSize: 13, padding: "8px 10px", borderRadius: 8, border: `1px solid ${T.border}`, background: T.surface }}>
-                  {(selectedTrend.vital_series || []).map((row) => <option key={row.field} value={row.field}>{row.label}</option>)}
-                </select>
-              </div>
-              <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 10, color: selectedTrend.latest_direction === "deteriorating" ? T.red : selectedTrend.latest_direction === "improving" ? "#2E7D32" : T.slate }}>Latest model-advisory direction: {String(selectedTrend.latest_direction).replace(/_/g, " ")}</div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 14, marginTop: 10 }}>
-                <div style={{ border: `1px solid ${T.borderSoft}`, borderRadius: 10, padding: "10px 10px 2px" }}>
-                  <Eyebrow>Model acuity estimate over reassessments</Eyebrow>
-                  {selectedTrend.advisory_acuity_series?.length ? <div style={{ height: 210 }}><ResponsiveContainer><LineChart data={selectedTrend.advisory_acuity_series} margin={{ left: -20, right: 12, top: 12, bottom: 4 }}><CartesianGrid stroke={T.borderSoft} vertical={false} /><XAxis dataKey="sequence" tick={{ fontSize: 11 }} label={{ value: "Reassessment sequence", position: "insideBottom", offset: -1, fontSize: 10 }} /><YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} reversed allowDecimals={false} tick={{ fontSize: 11 }} /><Tooltip formatter={(v) => [`Acuity ${v}`, "Model estimate"]} labelFormatter={(v) => `Sequence ${v}`} /><Line type="linear" dataKey="acuity" stroke={T.green700} strokeWidth={2.5} dot={{ r: 4 }} /></LineChart></ResponsiveContainer></div> : <EmptyState>No comparable numeric advisory estimates were recorded.</EmptyState>}
-                </div>
-                <div style={{ border: `1px solid ${T.borderSoft}`, borderRadius: 10, padding: "10px 10px 2px" }}>
-                  <Eyebrow>{selectedVital ? `${selectedVital.label} (${selectedVital.unit})` : "Recorded vital changes"}</Eyebrow>
-                  {selectedVital?.points?.length ? <div style={{ height: 210 }}><ResponsiveContainer><LineChart data={selectedVital.points} margin={{ left: -5, right: 12, top: 12, bottom: 4 }}><CartesianGrid stroke={T.borderSoft} vertical={false} /><XAxis dataKey="sequence" tick={{ fontSize: 11 }} label={{ value: "Reassessment sequence", position: "insideBottom", offset: -1, fontSize: 10 }} /><YAxis domain={["auto", "auto"]} tick={{ fontSize: 11 }} /><Tooltip formatter={(v) => [`${v} ${selectedVital.unit}`, selectedVital.label]} labelFormatter={(v) => `Sequence ${v}`} /><Line type="linear" dataKey="value" stroke={T.blue} strokeWidth={2.5} dot={{ r: 4 }} /></LineChart></ResponsiveContainer></div> : <EmptyState>No numeric vital changes were available for this reassessment.</EmptyState>}
-                </div>
-              </div>
-              <div style={{ fontSize: 11.5, color: "#8A4B00", background: T.yellow50, border: "1px solid #EEDD9A", borderRadius: 8, padding: "8px 10px", marginTop: 10, lineHeight: 1.5 }}><b>Advisory only:</b> “Improving” and “deteriorating” describe movement in the recorded model acuity estimate. They are not diagnoses, outcomes, or a substitute for clinical review.</div>
+              {hiddenCharts.length === TREND_CHARTS.length
+                ? <EmptyState>Select a chart to show it.</EmptyState>
+                : <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 290px), 1fr))", gap: 10 }}>
+                  {TREND_CHARTS.filter((chart) => !hiddenCharts.includes(chart.field))
+                    .map((chart) => <TrendChart key={chart.field} chart={chart} trend={selectedTrend} />)}
+                </div>}
             </>}
           </Card>
           {(drillCat || drillRole) && (
@@ -173,7 +227,7 @@ export default function Analytics() {
               {drilled === null && <Spinner size={12} />}
             </div>
           )}
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(300px, 1.05fr) minmax(320px, 1.4fr)", gap: 14, marginTop: 14 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 14, marginTop: 14 }}>
             <Card style={{ padding: 16 }}>
               <Eyebrow>Decided cases by acuity</Eyebrow>
               {donut.length === 0 ? <EmptyState>No categorised decisions in this window yet — they appear the moment a decision is logged.</EmptyState> : (
@@ -250,7 +304,7 @@ export default function Analytics() {
               )}
             </Card>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(320px, 1.4fr) minmax(300px, 1.05fr)", gap: 14, marginTop: 14 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 14, marginTop: 14 }}>
             <Card style={{ padding: 16 }}>
               <Eyebrow>Audit activity over time {drillCat || drillRole ? "(drilled)" : ""}</Eyebrow>
               {timeline.length === 0 ? <EmptyState>Nothing logged in this window.</EmptyState> : (

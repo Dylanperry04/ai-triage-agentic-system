@@ -16,6 +16,27 @@ beforeEach(() => {
 });
 const lastBody = () => JSON.parse(calls[calls.length - 1].opts.body);
 
+it("locks on authentication expiry and leaves a forbidden action as a permission error", async () => {
+  const expire = vi.fn();
+  window.addEventListener("alter:session-expired", expire);
+  try {
+    global.fetch.mockResolvedValueOnce({ status: 401 });
+    await expect(api.getCase("case-1")).rejects.toMatchObject({ status: 401 });
+    global.fetch.mockResolvedValueOnce({
+      status: 200, redirected: true, headers: { get: () => "text/html" },
+    });
+    await expect(api.getCase("case-1")).rejects.toMatchObject({ status: 401 });
+    global.fetch.mockResolvedValueOnce({
+      ok: false, status: 403, headers: { get: () => "application/json" },
+      json: async () => ({ detail: "Permission denied" }),
+    });
+    await expect(api.getCase("case-1")).rejects.toMatchObject({ status: 403, detail: "Permission denied" });
+    expect(expire).toHaveBeenCalledTimes(2);
+  } finally {
+    window.removeEventListener("alter:session-expired", expire);
+  }
+});
+
 describe("decision payloads match the backend review contract", () => {
   it("accept logs ACCEPTED_AS_PRESENTED with system prediction and clinician decision", async () => {
     await decisions.accept("case-1", { systemPrediction: "Very Urgent (Orange)" });

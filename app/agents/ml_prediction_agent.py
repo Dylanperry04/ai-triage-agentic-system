@@ -338,58 +338,62 @@ def run_ml_prediction(triage_input: TriageTimeInput) -> MLPredictionResult:
     )
 
 
-def _run_uhl_prediction(triage_input: TriageTimeInput) -> MLPredictionResult:
-    """Run the pinned UHL model through its exact 13-field serving contract."""
-    from types import SimpleNamespace
-
+def load_uhl_serving_bundle():
+    """Load the artifact used for both prediction and the supported input options."""
     from app.constants import (
         DATASET_SOURCE,
         FEATURE_SCHEMA_HASH,
         MODEL_INPUT_COLUMNS,
     )
+    from app.ml.trusted_artifact import load_verified_model
+    from ml_training.uhl_synthetic.serving import validate_uhl_serving_bundle
+
+    bundle = load_verified_model(settings.uhl_model_path, settings.expected_model_sha256)
+    validate_uhl_serving_bundle(bundle, require_deployable=True)
+    if bundle.get("dataset_source") != DATASET_SOURCE:
+        raise ValueError("model dataset source does not match the UHL application")
+    if bundle.get("dataset_sha256") != settings.expected_dataset_sha256:
+        raise ValueError("model dataset hash does not match the packaged UHL cohort")
+    if list(bundle.get("raw_input_columns") or []) != list(MODEL_INPUT_COLUMNS):
+        raise ValueError("model input order does not match the UHL serving contract")
+    if bundle.get("raw_input_schema_hash") != FEATURE_SCHEMA_HASH:
+        raise ValueError("model feature schema hash does not match the UHL release")
+    return bundle
+
+
+def _run_uhl_prediction(triage_input: TriageTimeInput) -> MLPredictionResult:
+    """Run the pinned UHL model through its exact 13-field serving contract."""
     from ml_training.uhl_synthetic.serving import (
+        UhlServingContractError,
+        UhlServingMeasurementRangeError,
         uhl_dataframe_from_triage_inputs,
-        validate_uhl_serving_bundle,
+        uhl_serving_input,
     )
 
+    # A new low systolic pressure must be saved and may trigger the vital
+    # safeguards even when the previous diastolic value is still on record.
+    # The model cannot use a contradictory pair as a current measurement.
+    if triage_input.sbp is not None and triage_input.dbp is not None and triage_input.dbp > triage_input.sbp:
+        message = "Repeat blood pressure to resolve the conflicting systolic and diastolic readings."
+        return MLPredictionResult(model_name="uhl_model_error", prediction_available=False,
+                                  model_note=message, prediction_input_guidance=message)
     model_path = settings.uhl_model_path
     if not model_path.is_file():
         return MLPredictionResult(
             model_name="uhl_model_unavailable",
             prediction_available=False,
-            model_note="The pinned UHL model artefact is missing; clinician review required.",
+            model_note="The prediction model is unavailable.",
         )
+    validating_inputs = False
     try:
-        from app.ml.trusted_artifact import load_verified_model
-        bundle = load_verified_model(model_path, settings.expected_model_sha256)
-        validate_uhl_serving_bundle(bundle, require_deployable=True)
-        if bundle.get("dataset_source") != DATASET_SOURCE:
-            raise ValueError("model dataset source does not match the UHL application")
-        if bundle.get("dataset_sha256") != settings.expected_dataset_sha256:
-            raise ValueError("model dataset hash does not match the packaged UHL cohort")
-        if list(bundle.get("raw_input_columns") or []) != list(MODEL_INPUT_COLUMNS):
-            raise ValueError("model input order does not match the UHL serving contract")
-        if bundle.get("raw_input_schema_hash") != FEATURE_SCHEMA_HASH:
-            raise ValueError("model feature schema hash does not match the UHL release")
-
-        item = SimpleNamespace(
-            age=triage_input.age,
-            arrival_time=triage_input.intime,
-            presenting_complaint=triage_input.chiefcomplaint,
-            temperature=triage_input.temperature,
-            temperature_unit=triage_input.temperature_unit,
-            heartrate=triage_input.heartrate,
-            resprate=triage_input.resprate,
-            o2sat=triage_input.o2sat,
-            sbp=triage_input.sbp,
-            dbp=triage_input.dbp,
-            pain=triage_input.pain,
-        )
+        bundle = load_uhl_serving_bundle()
+        validating_inputs = True
         frame = uhl_dataframe_from_triage_inputs(
-            [item],
+            [uhl_serving_input(triage_input)],
             allowed_complaints=bundle.get("seen_presenting_complaints"),
             fitted_age_support=bundle.get("fitted_age_support"),
         )
+        validating_inputs = False
         model = bundle["model"]
         probabilities = model.predict_proba(frame)
         classes = np.asarray(getattr(model, "classes_", []))
@@ -416,13 +420,37 @@ def _run_uhl_prediction(triage_input: TriageTimeInput) -> MLPredictionResult:
             threshold_source="deployment_policy",
         )
     except Exception as exc:
+        message = "The prediction model could not produce an estimate."
+        input_guidance = None
+        if validating_inputs and isinstance(exc, UhlServingContractError):
+            problem = str(exc)
+            outside_measurement_range = isinstance(exc, UhlServingMeasurementRangeError)
+            if problem.startswith("The chosen prediction category"):
+                message = "The chosen prediction category conflicts with the recorded complaint."
+            elif problem.startswith("presenting_complaint"):
+                message = "Choose a supported prediction category for this complaint to request a model estimate."
+            elif "outside the ML model scope" in problem:
+                message = "This presentation is outside the prediction model's scope."
+            elif "outside fitted support" in problem:
+                message = "The recorded age is outside the prediction model's supported range."
+            elif outside_measurement_range or problem.endswith("is required"):
+                field = exc.field if outside_measurement_range else problem.removesuffix(" is required")
+                label = {"arrival_time": "arrival time", "heartrate": "heart rate",
+                         "resprate": "respiratory rate", "o2sat": "oxygen saturation",
+                         "sbp": "systolic blood pressure", "dbp": "diastolic blood pressure",
+                         "pain": "pain score"}.get(field, field)
+                if outside_measurement_range:
+                    message = f"The recorded {label} is outside the model’s supported range. Check the reading and unit."
+                else:
+                    message = f"Record {label} to request a model estimate."
+            else:
+                message = "One or more recorded values are outside the prediction model's supported inputs."
+            input_guidance = message
         return MLPredictionResult(
             model_name="uhl_model_error",
             prediction_available=False,
-            model_note=(
-                f"The pinned UHL model could not produce an estimate: {exc}. "
-                "Clinician review required."
-            ),
+            model_note=message,
+            prediction_input_guidance=input_guidance,
         )
 
 

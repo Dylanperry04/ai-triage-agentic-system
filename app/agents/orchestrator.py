@@ -64,7 +64,10 @@ def run_workflow(
     from app.rules.mts_assessment import evaluate_mts_checklist
     checklist = MTSChecklist.model_validate(case.mts_checklist) if case.mts_checklist else None
     with observe_tool("mts.checklist") as receipt:
-        mts_assessment = evaluate_mts_checklist(checklist, triage_input.chiefcomplaint)
+        mts_assessment = evaluate_mts_checklist(
+            checklist, triage_input.chiefcomplaint,
+            model_complaint_category=triage_input.model_complaint_category,
+        )
         receipt["versions"].update(rules=mts_assessment["catalog_version"],
                                    catalog_sha256=mts_assessment["catalog_sha256"])
         receipt["reason_code"] = mts_assessment["status"]

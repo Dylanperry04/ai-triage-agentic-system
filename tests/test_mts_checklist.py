@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 from app.rules.mts_catalog import CHARTS, VERSION, catalog_hash, catalog_payload, propose_flowchart
 from app.rules.mts_assessment import evaluate_mts_checklist
+from app.rules.mts_presentation import describe_mts_checklist
 from app.schemas.mts import MTSChecklist
 
 
@@ -115,6 +116,58 @@ def test_source_defined_oxygen_thresholds_require_assessed_delivery_context(satu
     assert "very_low_spo2" not in result["matched_discriminators"]
 
 
+@pytest.mark.parametrize("pattern,expected,priority", [
+    ("none", (False, False, False), 5),
+    ("regular", (True, False, False), 4),
+    ("persistent", (True, True, False), 3),
+    ("blood", (True, None, True), 2),
+])
+def test_current_vomiting_choice_uses_the_existing_abdominal_chart_rules(pattern, expected, priority):
+    chart = "abdominal_pain_adults"
+    observations = absent(chart)
+    if pattern == "blood":
+        observations.pop("persistent_vomiting")
+    checklist = MTSChecklist(**form(chart, vomiting_pattern=pattern, observations=observations))
+    result = evaluate_mts_checklist(checklist, "Abdominal pain")
+    assert result["vomiting_pattern"] == pattern
+    assert result["priority"] == priority
+    assert tuple(checklist.observations[name].value for name in (
+        "vomiting", "persistent_vomiting", "vomiting_blood",
+    )) == expected
+
+
+def test_switching_charts_keeps_previously_recorded_persistence_with_blood():
+    checklist = MTSChecklist(**form("chest_pain", vomiting_pattern="blood", observations={
+        "persistent_vomiting": {"state": "assessed", "value": True},
+    }))
+    result = evaluate_mts_checklist(checklist, "Chest pain")
+    assert result["candidate_priority"] == 3
+    assert "persistent_vomiting" in result["matched_discriminators"]
+    assert result["status"] == "vomiting_blood_requires_flowchart_review"
+
+
+def test_no_current_vomiting_preserves_a_distinct_positive_history():
+    chart = "abdominal_pain_adults"
+    observations = absent(chart)
+    observations["history_of_acutely_vomiting_blood"] = {"state": "assessed", "value": True}
+    result = evaluate_mts_checklist(
+        MTSChecklist(**form(chart, vomiting_pattern="none", observations=observations)), "Abdominal pain",
+    )
+    assert result["matched_discriminators"] == ["history_of_acutely_vomiting_blood"]
+    assert result["priority"] == 3
+
+
+@pytest.mark.parametrize("chart,candidate", [("chest_pain", 4), ("head_injury", 4), ("limb_problems", None)])
+def test_recorded_blood_outside_current_chart_prompts_review_without_a_new_rule(chart, candidate):
+    checklist = MTSChecklist(**form(chart, vomiting_pattern="blood", observations=absent(chart)))
+    result = evaluate_mts_checklist(checklist, CHARTS[chart]["name"])
+    assert result["vomiting_pattern"] == "blood"
+    assert result["priority"] is None and not result["assessment_complete"]
+    assert result["candidate_priority"] == candidate
+    assert "vomiting_blood" not in result["matched_discriminators"]
+    assert describe_mts_checklist(result)["select_another_flowchart"] is True
+
+
 @pytest.mark.parametrize("temperature,matched", [(37.5, []), (37.51, ["warm"]),
     (38.5, ["hot", "warm"]), (41, ["very_hot", "hot", "warm"])])
 def test_temperature_boundaries_follow_definition_and_source_rows_are_not_nursing_assessments(temperature, matched):
@@ -125,6 +178,29 @@ def test_temperature_boundaries_follow_definition_and_source_rows_are_not_nursin
     observations["temperature"]["state"] = "source_recorded"
     result = evaluate_mts_checklist(MTSChecklist(**args), "Abdominal pain")
     assert result["matched_discriminators"] == []
+
+@pytest.mark.parametrize("chart", ["abdominal_pain_adults", "shortness_of_breath_adults", "wounds"])
+def test_exclusive_skin_temperature_choice_retains_lower_temperature_thresholds(chart):
+    observations = absent(chart)
+    observations["temperature"] = {"state": "assessed", "value": 41}
+    for level in ("warm", "hot", "very_hot"):
+        observations[level] = {"state": "assessed", "value": True}
+    checklist = MTSChecklist(**form(chart, observations=observations))
+    result = evaluate_mts_checklist(checklist, CHARTS[chart]["name"])
+    assert set(result["matched_discriminators"]) == {"warm", "hot", "very_hot"}
+    assert not result["conflicting_observations"]
+    assert result["candidate_priority"] == 2
+
+
+def test_legacy_temperature_conflict_requests_resolution_and_keeps_urgency():
+    chart = "shortness_of_breath_adults"
+    observations = absent(chart)
+    observations["very_hot"] = {"state": "assessed", "value": True}
+    checklist = MTSChecklist(**form(chart, observations=observations))
+    result = evaluate_mts_checklist(checklist, CHARTS[chart]["name"])
+    assert set(result["conflicting_observations"]) == {"warm", "hot", "very_hot"}
+    assert result["candidate_priority"] == 2 and result["priority"] is None
+
 
 
 @pytest.mark.parametrize("measured,very_low,low", [(329, True, True), (330, False, True), (500, False, False)])
@@ -149,3 +225,70 @@ def test_ordered_determining_discriminator_and_conflicts_are_not_completed():
     assert result['priority'] is None and result['assessment_complete'] is False
     assert result['candidate_priority'] == 1
     assert 'very_hot' in result['conflicting_observations']
+
+
+def test_saved_conflicting_pain_levels_keep_evidence_and_urgency_until_resolved():
+    observations = absent("chest_pain")
+    for level in ("severe_pain", "moderate_pain", "recent_mild_pain", "pleuritic_pain"):
+        observations[level]["value"] = True
+    result = evaluate_mts_checklist(MTSChecklist(**form(observations=observations)), "Chest pain")
+    assert result["status"] == "conflicting_observations_require_resolution"
+    assert not result["assessment_complete"]
+    assert result["priority"] is None
+    assert result["candidate_priority"] == 2
+    assert result["conflicting_observations"] == ["severe_pain", "moderate_pain", "recent_mild_pain"]
+    assert set(result["matched_discriminators"]) == {
+        "severe_pain", "moderate_pain", "recent_mild_pain", "pleuritic_pain",
+    }
+    assert {row["id"] for row in result["executed_rules"] if row["related_findings_conflict"]} == {
+        "severe_pain", "moderate_pain", "recent_mild_pain",
+    }
+    status = describe_mts_checklist(result)
+    assert status["state"] == "pending_input"
+    assert {row["state"] for row in status["pending_discriminators"]} == {"needs_clarification"}
+
+    observations["moderate_pain"]["value"] = False
+    observations["recent_mild_pain"]["value"] = False
+    resolved = evaluate_mts_checklist(MTSChecklist(**form(observations=observations)), "Chest pain")
+    assert resolved["assessment_complete"] and resolved["priority"] == 2
+    assert resolved["matched_discriminators"] == ["severe_pain", "pleuritic_pain"]
+
+
+@pytest.mark.parametrize("ordinary", [
+    {"state": "not_assessed"}, {"state": "assessed", "value": False},
+    {"state": "assessed", "value": True},
+])
+def test_vomiting_characteristics_only_conflict_with_explicit_absence_of_vomiting(ordinary):
+    observations = absent("abdominal_pain_adults")
+    observations.update(vomiting=ordinary, persistent_vomiting={"state": "assessed", "value": True},
+                        vomiting_blood={"state": "assessed", "value": True})
+    result = evaluate_mts_checklist(MTSChecklist(**form("abdominal_pain_adults", observations=observations)), "Abdominal pain")
+    assert result["candidate_priority"] == 2
+    if ordinary.get("value") is False:
+        assert result["conflicting_observations"] == ["vomiting_blood", "persistent_vomiting", "vomiting"]
+        assert not result["assessment_complete"]
+    else:
+        assert not result["conflicting_observations"]
+        assert result["assessment_complete"]
+
+
+def test_a_history_of_vomiting_blood_can_coexist_with_no_current_vomiting():
+    observations = absent("abdominal_pain_adults")
+    observations["history_of_acutely_vomiting_blood"]["value"] = True
+    result = evaluate_mts_checklist(MTSChecklist(**form("abdominal_pain_adults", observations=observations)), "Abdominal pain")
+    assert result["assessment_complete"] and result["priority"] == 3
+    assert not result["conflicting_observations"]
+
+
+def test_gross_deformity_implies_general_deformity():
+    observations = absent("limb_problems")
+    observations["gross_deformity"]["value"] = True
+    result = evaluate_mts_checklist(MTSChecklist(**form("limb_problems", observations=observations)), "Limb problems")
+    assert result["candidate_priority"] == 3
+    assert not result["assessment_complete"]
+    assert result["conflicting_observations"] == ["gross_deformity", "deformity"]
+
+    observations["deformity"]["value"] = True
+    resolved = evaluate_mts_checklist(MTSChecklist(**form("limb_problems", observations=observations)), "Limb problems")
+    assert resolved["assessment_complete"] and resolved["priority"] == 3
+    assert resolved["matched_discriminators"] == ["gross_deformity", "deformity"]

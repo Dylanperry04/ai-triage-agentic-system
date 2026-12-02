@@ -105,9 +105,19 @@ ALIASES = {
 }
 
 
-def propose_flowchart(complaint):
+def propose_flowchart(complaint, *, model_complaint_category=None):
     text = " ".join(str(complaint or "").casefold().split())
     proposed = ALIASES.get(text)
+    category = " ".join(str(model_complaint_category or "").casefold().split())
+    category_chart = ALIASES.get(category)
+    if proposed and category_chart and proposed != category_chart:
+        return {"flowchart_id": None, "method": "conflicting_complaint_categories",
+                "requires_nurse_confirmation": True,
+                "reason": "The recorded complaint and selected prediction category suggest different charts."}
+    if not proposed and category_chart:
+        return {"flowchart_id": category_chart, "method": "selected_complaint_category_mapping_v1",
+                "requires_nurse_confirmation": True,
+                "reason": "The selected prediction category suggests this flowchart."}
     return {"flowchart_id": proposed, "method": "exact_complaint_mapping_v1",
             "requires_nurse_confirmation": True,
             "reason": "Exact presenting-complaint mapping" if proposed else "No unambiguous supported mapping; select the appropriate chart"}

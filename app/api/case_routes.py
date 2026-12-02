@@ -29,11 +29,11 @@ import threading
 import uuid
 from functools import wraps
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from app.api.auth_dependencies import requires, get_auth_context
@@ -351,6 +351,9 @@ def _merge_workflow_state(
     submitted by an authorised reviewer.
     """
     merged = dict(previous or {})
+    # These are measurements from a single checklist save rather than current
+    # case attributes. Carrying them into later events would duplicate them.
+    merged.pop("checklist_observation_event", None)
     history = list(merged.get("escalation_history") or [])
     terminal_review = bool(update.pop("_terminal_review_decision", False))
     supersede_acceptance = bool(update.pop("_supersede_prior_acceptance", False))
@@ -416,7 +419,7 @@ def _merge_workflow_state(
         # Clear a stale "request more information" so an accepted/overridden
         # case does not carry a dangling info request, and make sure the
         # escalation reads as resolved rather than still-requested.
-        for stale in ("requested_fields", "requesting_role", "request_timestamp", "information_request_note"):
+        for stale in ("requested_fields", "pending_requested_fields", "requesting_role", "request_timestamp", "information_request_note"):
             merged.pop(stale, None)
         if _active_escalation_exists(previous):
             merged["escalation_required"] = False
@@ -453,6 +456,8 @@ def _merge_workflow_state(
             "overdue_vitals_alert_active": False,
             "notifications_suppressed": True,
         })
+        merged.pop("pending_requested_fields", None)
+        merged.pop("request_timestamp", None)
     merged["state_revision"] = _state_revision(previous or {}) + 1
     return merged
 
@@ -465,16 +470,17 @@ def _case_dict_with_workflow_updates(
     from app.schemas.mts import current_checklist
     checklist = current_checklist(workflow_state)
     if checklist:
+        from app.storage.entered_cases import entered_observation_provenance
         case_dict["mts_checklist"] = checklist
         case_dict["mts_checklist_revision"] = workflow_state.get("mts_checklist_revision")
-        case_dict["mts_observation_provenance"] = workflow_state.get("observation_provenance") or {}
+        case_dict["mts_observation_provenance"] = entered_observation_provenance(case, workflow_state)
         case_dict["mts_recording_metadata"] = {"recorded_at": workflow_state.get("mts_checklist_recorded_at"),
                                               "recorded_by": workflow_state.get("mts_checklist_recorded_by")}
     updates = dict((workflow_state or {}).get("latest_triage_updates") or {})
     if not updates:
         return case_dict
     triage = dict(case_dict.get("triage") or {})
-    for key in set(_ALLOWED_FOLLOWUP_VITALS) | {"chiefcomplaint", "temperature_unit"}:
+    for key in set(_ALLOWED_FOLLOWUP_VITALS) | {"chiefcomplaint", "model_complaint_category", "temperature_unit"}:
         if key in updates and updates[key] != "":
             value = updates[key]
             # EDTriageCase follows the source UHL/MIMIC contract where pain is
@@ -710,9 +716,19 @@ def _require_patient_explanation_route_enabled(ctx: AuthContext) -> None:
 
 _AI_WORKFLOW_STATE_FIELDS = {
     "latest_workflow_run_id", "workflow_run_id", "latest_assessment_at",
+    "checklist_observation_event",
     "latest_system_acuity", "latest_system_prediction", "latest_model_version",
     "latest_model_sha256", "assessment_previous_system_acuity",
     "assessment_new_system_acuity", "advisory_trend", "escalation_evidence",
+}
+
+_OPERATIONAL_WORKFLOW_STATE_FIELDS = {
+    "case_uid", "source_dataset", "case_status", "review_status", "state_revision",
+    "updated_at_utc", "accepted_timestamp", "discharged_at", "assigned_acuity",
+    "assigned_acuity_source", "escalation_status", "escalation_state",
+    "escalation_target_role", "escalation_requested_at", "escalation_confirmed_at",
+    "last_vitals_updated_at", "last_vitals_checked_at", "overdue_vitals_alert_active",
+    "notification_target_role", "information_response_received_at", "reassessment_target_role",
 }
 
 
@@ -721,12 +737,11 @@ def _workflow_state_for_caller(
 ) -> Dict[str, Any]:
     """Apply clinical-content and AI-review permissions to operational case responses."""
     filtered = dict(state or {})
+    if not authz.has_permission(ctx, authz.PERM_VIEW_CLINICAL_CONTENT):
+        return {key: value for key, value in filtered.items() if key in _OPERATIONAL_WORKFLOW_STATE_FIELDS}
     # File access is authorized separately against the current escalation.
     # General case/queue responses never carry the underlying storage paths.
     filtered.pop("scan_uploads", None)
-    if not authz.has_permission(ctx, authz.PERM_VIEW_CLINICAL_CONTENT):
-        filtered.pop("supporting_information", None)
-        filtered.pop("information_request_note", None)
     if authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION):
         return filtered
     return {
@@ -749,25 +764,8 @@ def _public_case_view(
     if not clinical:
         out = safe_dto.safe_case_summary(
             rc.case_uid, rc.source_dataset, workflow_state=public_workflow_state)
-        out.update(safe_dto.safe_display_identity(
-            _case_dict_with_workflow_updates(rc.case, workflow_state)
-        ))
-        if rc.case.get("synthetic_demo"):
-            out.update({
-                "is_synthetic_demo": True,
-                "demo_data_notice": (
-                    rc.case.get("demo_data_notice")
-                    or "Synthetic case; not a recorded patient observation."
-                ),
-            })
-        if rc.case.get("public_mimic_demo"):
-            out.update({
-                "is_public_mimic_demo": True,
-                "demo_data_notice": (
-                    rc.case.get("demo_data_notice")
-                    or "Public MIMIC-IV-ED sample. View-only data."
-                ),
-            })
+        out["record_origin"] = rc.case.get("record_origin") or "preloaded"
+        out.update(safe_dto.case_source_notice(rc.case))
         return out
     return safe_dto.safe_clinical_case_view(
         rc.case_uid,
@@ -922,7 +920,8 @@ def workflow_queue(
     from collections import Counter
     from app.storage.case_state_repository import read_case_states, read_latest_case_states
 
-    can_review_ai = authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION)
+    can_view_clinical_content = authz.has_permission(ctx, authz.PERM_VIEW_CLINICAL_CONTENT)
+    can_review_ai = can_view_clinical_content and authz.has_permission(ctx, authz.PERM_REVIEW_AI_PREDICTION)
 
     # The worklist is a retention surface, not a paged feed: an active case that
     # falls outside the window disappears from the queue entirely rather than
@@ -957,14 +956,15 @@ def workflow_queue(
         if wanted and wanted not in {label, str(state.get("case_status") or "").lower()}:
             continue
         identity_labels: Dict[str, Any] = {}
-        try:
-            rc = case_resolver.resolve(case_uid)
-            if rc is not None:
-                identity_labels = safe_dto.safe_display_identity(
-                    _case_dict_with_workflow_updates(rc.case, state)
-                )
-        except Exception:
-            identity_labels = {}
+        if can_view_clinical_content:
+            try:
+                rc = case_resolver.resolve(case_uid)
+                if rc is not None:
+                    identity_labels = safe_dto.safe_display_identity(
+                        _case_dict_with_workflow_updates(rc.case, state)
+                    )
+            except Exception:
+                identity_labels = {}
         row = {
             "case_uid": case_uid,
             "source_dataset": state.get("source_dataset"),
@@ -987,7 +987,6 @@ def workflow_queue(
             "escalation_confirmed_by_role": state.get("escalation_confirmed_by_role"),
             "escalation_requested_at": state.get("escalation_requested_at"),
             "escalation_confirmed_at": state.get("escalation_confirmed_at"),
-            "escalation_reason": state.get("escalation_reason"),
             "discharged_at": state.get("discharged_at"),
             "last_vitals_updated_at": state.get("last_vitals_updated_at"),
             "last_vitals_checked_at": state.get("last_vitals_checked_at"),
@@ -999,6 +998,8 @@ def workflow_queue(
             "reassessment_target_role": state.get("reassessment_target_role"),
             "updated_at_utc": state.get("updated_at_utc"),
         }
+        if can_view_clinical_content:
+            row["escalation_reason"] = state.get("escalation_reason")
         # The exact current assessment link is required for a Triage Nurse or
         # ED Doctor to act on an off-page notification. Do not expose the model
         # link or estimate to an ED Nurse, whose role is observations only.
@@ -1022,7 +1023,7 @@ def workflow_queue(
             rows.append({
                 "case_uid": rc.case_uid,
                 "source_dataset": rc.source_dataset,
-                **safe_dto.safe_display_identity(rc.case),
+                **(safe_dto.safe_display_identity(rc.case) if can_view_clinical_content else {}),
                 "workflow_status": "new_unreviewed",
                 "case_status": "new_unreviewed",
                 "updated_at_utc": "",
@@ -1118,6 +1119,8 @@ def run_assessment(case_uid: str,
         saved = _saved_current_assessment(rc, workflow_state, case)
         if saved is not None:
             return saved
+    if not preview and _is_case_closed(workflow_state):
+        raise HTTPException(409, "A closed case cannot receive a new assessment.")
     run_id = None if preview else str(uuid.uuid4())
     with tool_execution("assessment_preview" if preview else "triage_assessment",
                         case_uid=rc.case_uid, workflow_run_id=run_id):
@@ -1156,7 +1159,11 @@ def run_assessment(case_uid: str,
             "updated_at_utc": _rec.timestamp_utc,
             "last_action": "ASSESSMENT_RUN",
             "case_status": previous_state.get("case_status") or "new_unreviewed",
-            "review_status": previous_state.get("review_status") or "assessment_complete",
+            "review_status": (
+                "reassessment_complete"
+                if previous_state.get("review_status") == "observations_updated_pending_assessment"
+                else previous_state.get("review_status") or "assessment_complete"
+            ),
             "latest_workflow_run_id": _rec.workflow_run_id,
             "mts_checklist_requires_assessment": False,
             "latest_assessment_at": _rec.timestamp_utc,
@@ -1399,10 +1406,13 @@ class ReviewBody(BaseModel):
     def _check_requested_fields(cls, v: list[str]) -> list[str]:
         from app.security.redaction import redact_text
         out = []
+        seen = set()
         for item in v or []:
-            value = redact_text(str(item or "").strip())
-            if value:
-                out.append(value[:120])
+            value = redact_text(str(item or "").strip())[:120]
+            key = value.casefold()
+            if value and key not in seen:
+                out.append(value)
+                seen.add(key)
         return out[:20]
 
     @field_validator("action_id")
@@ -1531,15 +1541,20 @@ def _review_workflow_state(
         })
     if status == "REQUEST_MORE_INFORMATION":
         from app.security.redaction import redact_text
+        from app.services.information_request import GENERAL_REQUEST_FIELD
+        fields = list(body.requested_fields) or [GENERAL_REQUEST_FIELD]
         state.update({
             "case_status": "request_more_info",
             "review_status": "information_requested",
-            "requested_fields": list(body.requested_fields or []),
+            "requested_fields": fields,
+            "pending_requested_fields": fields,
             "requesting_role": role,
             "request_timestamp": now,
             "information_request_note": redact_text(body.review_comment or ""),
             "information_response_received_at": None,
             "information_response_by_role": None,
+            "information_response_to_request_at": None,
+            "information_responses": [],
         })
     if status in _ESCALATION_REQUEST_STATUSES:
         target_role = _canonical_escalation_target(
@@ -1786,20 +1801,26 @@ def submit_review(case_uid: str, body: ReviewBody,
     final_acuity = body.final_clinician_acuity
     completion_status = None
     if status == "ACCEPTED_AS_PRESENTED":
+        if body.clinician_override or body.override_reason:
+            raise HTTPException(422, "Use the override action to assign a different acuity.")
         from app.constants import DATASET_SOURCE
         if rc.source_dataset == DATASET_SOURCE:
-            from app.storage.workflow_run_repository import read_workflow_run
-            linked = read_workflow_run(settings.processed_dir / "workflow_runs.jsonl", supplied_run_id, rc.case_uid)
-            if not linked:
-                raise HTTPException(409, "The exact assessment evidence is unavailable")
+            linked = _saved_current_assessment(rc, previous_state)
+            if linked is None:
+                raise HTTPException(409, "The saved assessment is out of date. Reassess the case before confirming.")
             mts_trace = linked.get("mts_assessment") or {}
             completion_status = mts_trace.get("status", "awaiting_nurse_checklist")
             complete = mts_trace.get("assessment_complete", completion_status == "research_category_requires_clinician_review")
             if not complete and len((body.assessment_exception_reason or "").strip()) < 5:
                 raise HTTPException(422, "MTS assessment is pending input. Resolve the outstanding findings or record an assessment exception reason (at least 5 characters). Urgent escalation remains available.")
+            system_acuity = _acuity_from_text(linked.get("final_acuity"))
+            trusted_system_prediction = linked.get("final_category") or (
+                f"Acuity {system_acuity}" if system_acuity is not None else None
+            )
         if system_acuity is None:
             raise HTTPException(status_code=409, detail="the linked assessment has no usable system acuity")
         final_acuity = system_acuity
+        trusted_system_prediction = trusted_system_prediction or f"Acuity {system_acuity}"
     elif status == "OVERRIDDEN":
         if final_acuity is None:
             final_acuity = _acuity_from_text(body.clinician_override or body.clinician_decision)
@@ -1886,9 +1907,10 @@ def submit_review(case_uid: str, body: ReviewBody,
         review_comment=body.review_comment,
         system_prediction=(
             str(trusted_system_prediction) if trusted_system_prediction is not None
-            else body.system_prediction
+            else (f"Acuity {system_acuity}" if system_acuity is not None else None)
         ),
-        clinician_decision=body.clinician_decision,
+        clinician_decision=(str(trusted_system_prediction) if status == "ACCEPTED_AS_PRESENTED"
+                            else body.clinician_decision),
         clinician_override=body.clinician_override,
         override_reason=effective_override_reason,
         previous_acuity=system_acuity,
@@ -1942,23 +1964,49 @@ _ALLOWED_FOLLOWUP_VITALS = {
     "temperature": (50.0, 115.0),   # Fahrenheit range (MIMIC default unit)
     "pain": (0.0, 10.0),            # 0 = no pain is a valid observation
 }
+class InformationResponseBody(BaseModel):
+    field: str = Field(min_length=1, max_length=120)
+    status: Literal["provided", "unavailable"]
+    note: str = Field(min_length=1, max_length=500)
+
+    @field_validator("field", "note")
+    @classmethod
+    def _checked_text(cls, value: str) -> str:
+        from app.security.redaction import redact_text
+        value = redact_text(value.strip())
+        if not value:
+            raise ValueError("Record a result or a reason.")
+        return value
+
+
 class FollowupBody(BaseModel):
     # A follow-up reruns the case with updated TRIAGE-TIME vitals to compare
     # acuity. Only an allow-list of vital keys is accepted, each numeric and
     # within a plausible physiological range; unknown keys or out-of-range values
     # are rejected rather than blindly merged onto the case.
-    updated_vitals: Dict[str, Any] = {}
+    updated_vitals: Dict[str, Any] = Field(default_factory=dict)
+    updated_temperature_unit: Literal["C", "F"] | None = None
+    expected_observations_at: Optional[str] = Field(default=None, max_length=80)
     updated_complaint: Optional[str] = Field(default=None, max_length=240)
+    updated_model_complaint_category: Optional[str] = Field(default=None, max_length=90)
     updated_context: Optional[str] = Field(default=None, max_length=1000)
+    information_request_at: Optional[str] = Field(default=None, max_length=80)
+    information_responses: list[InformationResponseBody] = Field(default_factory=list, max_length=20)
     scan_uploads: list[Dict[str, Any]] = Field(default_factory=list)
 
-    @field_validator("updated_vitals")
+    @field_validator("information_responses")
     @classmethod
-    def _validate_updated_vitals(cls, v: Dict[str, Any]) -> Dict[str, Any]:
-        if not v:
-            return {}
+    def _unique_responses(cls, value: list[InformationResponseBody]) -> list[InformationResponseBody]:
+        if len({item.field for item in value}) != len(value):
+            raise ValueError("Record each requested item once.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_updated_vitals(self):
+        if self.updated_temperature_unit is not None and "temperature" not in self.updated_vitals:
+            raise ValueError("A temperature unit requires a temperature measurement.")
         clean: Dict[str, Any] = {}
-        for key, value in v.items():
+        for key, value in self.updated_vitals.items():
             if key not in _ALLOWED_FOLLOWUP_VITALS:
                 raise ValueError(
                     f"Unknown vital '{key}'. Allowed: {sorted(_ALLOWED_FOLLOWUP_VITALS)}")
@@ -1969,11 +2017,22 @@ class FollowupBody(BaseModel):
             except (TypeError, ValueError):
                 raise ValueError(f"Vital '{key}' must be numeric, got {value!r}")
             lo, hi = _ALLOWED_FOLLOWUP_VITALS[key]
+            scale = ""
+            if key == "temperature":
+                scale = f" °{self.temperature_unit}"
+                if self.temperature_unit == "C":
+                    lo, hi = (lo - 32) * 5 / 9, (hi - 32) * 5 / 9
             if not (lo <= num <= hi):
                 raise ValueError(
-                    f"Vital '{key}'={num} out of plausible range [{lo}, {hi}]")
+                    f"Vital '{key}'={num} out of plausible range [{lo:.4g}, {hi:.4g}]{scale}")
             clean[key] = num
-        return clean
+        self.updated_vitals = clean
+        return self
+
+    @property
+    def temperature_unit(self) -> Literal["C", "F"]:
+        # Existing callers without a unit submit Fahrenheit.
+        return self.updated_temperature_unit or "F"
 
     @field_validator("updated_complaint", "updated_context")
     @classmethod
@@ -1982,6 +2041,20 @@ class FollowupBody(BaseModel):
             return None
         text = str(v).strip()
         return text or None
+
+    @field_validator("updated_model_complaint_category")
+    @classmethod
+    def _validate_model_category(cls, value: Optional[str]) -> Optional[str]:
+        from ml_training.uhl_synthetic.serving import resolve_uhl_presenting_complaint
+        return resolve_uhl_presenting_complaint(value) if value else None
+
+    @property
+    def model_category_supplied(self) -> bool:
+        return "updated_model_complaint_category" in self.model_fields_set
+
+    @property
+    def complaint_update(self) -> bool:
+        return bool(self.updated_complaint) or self.model_category_supplied
 
     @field_validator("scan_uploads")
     @classmethod
@@ -2030,34 +2103,17 @@ class FollowupExplanationBody(FollowupBody):
     question: Optional[str] = None
 
 
-def _changed_vital_summary(case_dict: Dict[str, Any],
-                           updated_vitals: Dict[str, Any]) -> list[dict[str, Any]]:
-    triage = case_dict.get("triage") or {}
-    changes = []
-    for key, value in updated_vitals.items():
-        previous = triage.get(key)
-        change = {"field": key, "previous": previous, "new": value}
-        if key == "temperature":
-            # Trends and the UHL model snapshot use Fahrenheit. Preserve the
-            # original reading too; never subtract raw Celsius from Fahrenheit.
-            change.update(unit="F", previous_source_value=previous,
-                          previous_source_unit=triage.get("temperature_unit") or "F")
-            if previous is not None and triage.get("temperature_unit") == "C":
-                change["previous"] = float(previous) * 9 / 5 + 32
-        changes.append(change)
-    return changes
-
-
 def _run_followup_workflows(
     rc,
     updated_vitals: Dict[str, Any],
     updated_complaint: Optional[str] = None,
+    *,
+    updated_model_complaint_category: Optional[str] = None,
+    model_category_supplied: bool = False,
+    updated_temperature_unit: Literal["C", "F"] = "F",
 ):
     previous_state = _latest_workflow_state(rc.case_uid)
     base_case_dict = _case_dict_with_workflow_updates(rc.case, previous_state)
-    previous = EDTriageCase(**base_case_dict)
-    with tool_execution("reassessment_baseline", case_uid=rc.case_uid):
-        prev_result = run_workflow(previous, include_llm_explanation=False)
     new_case_dict = dict(base_case_dict)
     triage = dict(new_case_dict.get("triage") or {})
     if updated_vitals:
@@ -2071,17 +2127,41 @@ def _run_followup_workflows(
             merged_vitals["pain"] = str(int(pain_val)) if float(pain_val).is_integer() else str(pain_val)
         triage.update(merged_vitals)
         if "temperature" in merged_vitals:
-            triage["temperature_unit"] = "F"
+            triage["temperature_unit"] = updated_temperature_unit
     if updated_complaint:
         triage["chiefcomplaint"] = updated_complaint
-    if updated_vitals or updated_complaint:
+    if updated_complaint or model_category_supplied:
+        triage["model_complaint_category"] = updated_model_complaint_category
+        from ml_training.uhl_synthetic.serving import UhlServingContractError, uhl_complaint_input
+        try:
+            uhl_complaint_input(triage.get("chiefcomplaint"), updated_model_complaint_category)
+        except UhlServingContractError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    if {"sbp", "dbp"} <= updated_vitals.keys() and updated_vitals["dbp"] > updated_vitals["sbp"]:
+        raise HTTPException(422, "Diastolic blood pressure must be at or below systolic blood pressure.")
+    if updated_vitals or updated_complaint or model_category_supplied:
         # A structured change supersedes the earlier checklist. The new
         # assessment and the persisted case must agree on which evidence is current.
         for field in ("mts_checklist", "mts_checklist_revision", "mts_observation_provenance", "mts_recording_metadata"):
             new_case_dict.pop(field, None)
     new_case_dict["triage"] = triage
+    with tool_execution("reassessment_baseline", case_uid=rc.case_uid):
+        prev_result = run_workflow(EDTriageCase(**base_case_dict), include_llm_explanation=False)
     new_result = run_workflow(EDTriageCase(**new_case_dict), include_llm_explanation=False)
-    return prev_result, new_result, _changed_vital_summary(base_case_dict, updated_vitals)
+    from app.services.observation_update import changed_vital_summary
+    return prev_result, new_result, changed_vital_summary(
+        base_case_dict.get("triage") or {}, updated_vitals, new_temperature_unit=updated_temperature_unit,
+    )
+
+
+def _followup_input_arguments(body: FollowupBody) -> dict:
+    arguments = {}
+    if body.model_category_supplied:
+        arguments.update(updated_model_complaint_category=body.updated_model_complaint_category,
+                         model_category_supplied=True)
+    if body.updated_temperature_unit is not None:
+        arguments["updated_temperature_unit"] = body.temperature_unit
+    return arguments
 
 
 def _final_acuity_from_workflow(result) -> Any:
@@ -2209,9 +2289,12 @@ def _verify_followup_uploads(case_uid: str, uploads: list[dict]) -> list[dict]:
 @_serialized_case_transition
 def followup_case(case_uid: str, body: FollowupBody, request: Request,
                   ctx: AuthContext = Depends(requires(authz.PERM_VIEW_CASE, "followup_case_identity"))):
+    from app.services.information_request import (
+        InformationRequestConflict, information_response_transition, validate_request_responses,
+    )
     if body.updated_vitals:
         _require_action_permission(ctx, authz.PERM_UPDATE_VITALS, "update_vitals", case_uid=case_uid)
-    if body.scan_uploads or body.updated_complaint or body.updated_context:
+    if body.scan_uploads or body.complaint_update or body.updated_context or body.information_responses:
         _require_action_permission(
             ctx,
             authz.PERM_PROVIDE_REQUESTED_INFORMATION,
@@ -2225,7 +2308,15 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
             status_code=409,
             detail="case is discharged/closed and cannot be reassessed",
         )
-    if not body.updated_vitals and not body.updated_complaint and not body.updated_context and not body.scan_uploads:
+    if ("expected_observations_at" in body.model_fields_set
+            and body.expected_observations_at != previous_state.get("latest_triage_updates_at")):
+        raise HTTPException(409, "The case observations changed. Reload the case before recording results.")
+    responses = [item.model_dump(mode="json") for item in body.information_responses]
+    try:
+        validate_request_responses(previous_state, body.information_request_at, responses)
+    except InformationRequestConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not (body.updated_vitals or body.complaint_update or body.updated_context or body.scan_uploads or responses):
         raise HTTPException(
             status_code=422,
             detail="Provide updated vitals, complaint/context, or scan metadata for reassessment.",
@@ -2239,7 +2330,7 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     new_workflow_run_id = str(uuid.uuid4())
     with tool_execution("reassessment", case_uid=rc.case_uid, workflow_run_id=new_workflow_run_id):
         prev_result, new_result, changed_vitals = _run_followup_workflows(
-            rc, body.updated_vitals, body.updated_complaint)
+            rc, body.updated_vitals, body.updated_complaint, **_followup_input_arguments(body))
     prev_a, new_a = (
         _final_acuity_from_workflow(prev_result),
         _final_acuity_from_workflow(new_result),
@@ -2255,6 +2346,10 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     from app.storage.workflow_run_repository import append_workflow_run
 
     now = datetime.now(timezone.utc).isoformat()
+    request_update, response_entries = information_response_transition(
+        previous_state, ctx=ctx, now=now, explicit=responses,
+        measured=body.updated_vitals, run_id=new_workflow_run_id,
+    )
     new_run_record = build_workflow_run_record(
         new_result, new_workflow_run_id, now, ctx=ctx,
     )
@@ -2275,8 +2370,12 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     changed_fields = list(body.updated_vitals.keys())
     if body.updated_complaint:
         changed_fields.append("chiefcomplaint")
+    if body.model_category_supplied:
+        changed_fields.append("model_complaint_category")
     if body.updated_context:
         changed_fields.append("clinician_supplied_context")
+    if response_entries:
+        changed_fields.append("information_responses")
     if body.scan_uploads:
         changed_fields.append("supporting_scan_metadata")
     out = safe_dto.safe_followup_response(
@@ -2291,17 +2390,20 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     # complaint); free-text clinical context and scan metadata are RECORDED with
     # the case but do not themselves recompute the acuity. Say so, so a
     # context-only submission is not mistaken for a vitals-driven reassessment.
-    recomputed = bool(body.updated_vitals) or bool(body.updated_complaint)
+    recomputed = bool(body.updated_vitals) or body.complaint_update
     out["additional_information"] = {
         "updated_complaint_supplied": bool(body.updated_complaint),
+        "updated_model_complaint_category_supplied": body.model_category_supplied,
         "updated_context_supplied": bool(body.updated_context),
+        "information_response_count": len(response_entries),
+        "information_request_complete": bool(request_update.get("information_response_received_at")),
         "scan_upload_count": len(body.scan_uploads),
         "scan_analysis_status": (
             "metadata_recorded_pending_multimodal_analysis" if body.scan_uploads else None
         ),
         "acuity_recomputed_from_structured_inputs": recomputed,
         "context_and_scan_are_recorded_not_scored": bool(
-            body.updated_context or body.scan_uploads
+            body.updated_context or body.scan_uploads or responses
         ),
         "reassessment_note": (
             "Acuity recomputed from updated vitals/complaint."
@@ -2322,19 +2424,22 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
         from app.storage.rerun_repository import append_rerun
         base_case_dict = _case_dict_with_workflow_updates(rc.case, previous_state)
         base_triage = base_case_dict.get("triage") or {}
-        changed = [VitalChange(field=k, previous=base_triage.get(k),
-                               new=v) for k, v in body.updated_vitals.items()]
+        changed = [VitalChange(**vital) for vital in changed_vitals]
         _rec = WorkflowRerunRecord(
             rerun_id=str(_uuid.uuid4()),
             timestamp_utc=now,
             case_uid=rc.case_uid, source_dataset=rc.source_dataset, stay_id=rc.stay_id,
+            workflow_run_id=new_workflow_run_id,
             previous_final_acuity=prev_a, new_final_acuity=new_a,
             previous_category=None, new_category=None,
             changed_vitals=changed,
             changed_fields=changed_fields,
             previous_chiefcomplaint=base_triage.get("chiefcomplaint"),
             new_chiefcomplaint=body.updated_complaint,
+            previous_model_complaint_category=base_triage.get("model_complaint_category"),
+            new_model_complaint_category=body.updated_model_complaint_category if body.complaint_update else base_triage.get("model_complaint_category"),
             updated_context=body.updated_context,
+            information_responses=response_entries,
             scan_uploads=[ScanUploadMetadata(**item) for item in body.scan_uploads],
             movement=compute_movement(prev_a, new_a),
             reason=out["change"],
@@ -2347,9 +2452,11 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
             and not bool(getattr(ctx, "is_demo_stub", False)),
             auth_source=getattr(ctx, "source", None))
         append_rerun(_settings.processed_dir / "workflow_reruns.jsonl", _rec)
-    except Exception:
-        if _sensitive_audit_mode():
-            raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Updated observations could not be linked to the reassessment history. Try again.",
+        ) from exc
     advisory_deteriorated = out.get("change_direction") == "escalation"
     reassessment_target = str(previous_state.get("requesting_role") or "").strip()
     if reassessment_target not in {"triage_nurse", "ed_doctor"}:
@@ -2384,7 +2491,6 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
         "changed_vitals": changed_vitals,
         "additional_information": out["additional_information"],
         "reassessment_target_role": reassessment_target,
-        "reassessment_notification_pending": True,
         "advisory_trend": (
             "deteriorating" if advisory_deteriorated
             else "improving" if out.get("change_direction") == "de-escalation"
@@ -2408,9 +2514,11 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
     if body.updated_vitals:
         latest_triage_updates.update(body.updated_vitals)
         if "temperature" in body.updated_vitals:
-            latest_triage_updates["temperature_unit"] = "F"
+            latest_triage_updates["temperature_unit"] = body.temperature_unit
     if body.updated_complaint:
         latest_triage_updates["chiefcomplaint"] = body.updated_complaint
+    if body.complaint_update:
+        latest_triage_updates["model_complaint_category"] = body.updated_model_complaint_category
     if recomputed:
         workflow_state_payload.update({
             "latest_triage_updates": latest_triage_updates,
@@ -2438,7 +2546,8 @@ def followup_case(case_uid: str, body: FollowupBody, request: Request,
         workflow_state_payload["scan_uploads"] = existing
     from app.services.observation_update import observation_transition
     workflow_state_payload.update(observation_transition(previous_state, ctx=ctx, now=now,
-        assessed_measurements=body.updated_vitals.keys()))
+        assessed_measurements=body.updated_vitals))
+    workflow_state_payload.update(request_update)
     workflow_state = _append_workflow_state(
         _merge_workflow_state(previous_state, workflow_state_payload)
     )
@@ -2693,7 +2802,7 @@ def followup_explain_case(
     ctx: AuthContext = Depends(requires(authz.PERM_ASK_CHATBOT, "followup_explain_case")),
 ):
     _require_patient_explanation_route_enabled(ctx)
-    if not body.updated_vitals and not body.updated_complaint:
+    if not body.updated_vitals and not body.complaint_update:
         raise HTTPException(
             status_code=422,
             detail="updated vitals or an updated complaint is required before follow-up explanation.",
@@ -2703,7 +2812,7 @@ def followup_explain_case(
 
     with tool_execution("reassessment_preview", case_uid=rc.case_uid):
         prev_result, new_result, changed_vitals = _run_followup_workflows(
-            rc, body.updated_vitals, body.updated_complaint)
+            rc, body.updated_vitals, body.updated_complaint, **_followup_input_arguments(body))
     evidence = safe_dto.safe_followup_multiagent_evidence(
         rc.case_uid,
         rc.source_dataset,
@@ -2712,6 +2821,7 @@ def followup_explain_case(
         changed_fields=(
             list(body.updated_vitals.keys())
             + (["chiefcomplaint"] if body.updated_complaint else [])
+            + (["model_complaint_category"] if body.model_category_supplied else [])
         ),
         changed_vitals=changed_vitals,
     )
@@ -2762,7 +2872,7 @@ async def followup_multiagent_explain_case(
     ),
 ):
     _require_multiagent_acuity_explanation_enabled(ctx)
-    if not body.updated_vitals and not body.updated_complaint:
+    if not body.updated_vitals and not body.complaint_update:
         raise HTTPException(
             status_code=422,
             detail="updated vitals or an updated complaint is required before follow-up explanation.",
@@ -2772,7 +2882,7 @@ async def followup_multiagent_explain_case(
 
     with tool_execution("reassessment_preview", case_uid=rc.case_uid):
         prev_result, new_result, changed_vitals = _run_followup_workflows(
-            rc, body.updated_vitals, body.updated_complaint)
+            rc, body.updated_vitals, body.updated_complaint, **_followup_input_arguments(body))
     evidence = safe_dto.safe_followup_multiagent_evidence(
         rc.case_uid,
         rc.source_dataset,
@@ -2781,6 +2891,7 @@ async def followup_multiagent_explain_case(
         changed_fields=(
             list(body.updated_vitals.keys())
             + (["chiefcomplaint"] if body.updated_complaint else [])
+            + (["model_complaint_category"] if body.model_category_supplied else [])
         ),
         changed_vitals=changed_vitals,
     )

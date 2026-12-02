@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
@@ -80,6 +81,14 @@ class UhlServingContractError(ValueError):
     """Raised when UHL serving inputs or artefacts are unsafe to use."""
 
 
+class UhlServingMeasurementRangeError(UhlServingContractError):
+    """A recorded measurement falls outside the fitted input contract."""
+
+    def __init__(self, field: str, *, low: float, high: float):
+        self.field = field
+        super().__init__(f"{field} must be finite and in {low:g}..{high:g}")
+
+
 def is_uhl_source_dataset(source_dataset: object) -> bool:
     return str(source_dataset or "").strip() in UHL_SYNTHETIC_DATASET_LABELS
 
@@ -112,11 +121,37 @@ def resolve_uhl_presenting_complaint(
     return _NORMALISED_COMPLAINTS[text]
 
 
+def uhl_complaint_input(recorded: str | None, selected: str | None) -> str | None:
+    """Prefer a staff-selected category only when compatible with the recorded complaint."""
+    complaint = " ".join((recorded or "").upper().split())
+    if not selected or complaint in OUT_OF_MODEL_SCOPE_COMPLAINTS:
+        return recorded
+    category = resolve_uhl_presenting_complaint(selected)
+    if complaint in _NORMALISED_COMPLAINTS and _NORMALISED_COMPLAINTS[complaint] != category:
+        raise UhlServingContractError("The chosen prediction category conflicts with the recorded complaint.")
+    return category
+
+
+def uhl_serving_input(triage_input):
+    """Project the same input into live inference and its immutable audit row."""
+    return SimpleNamespace(
+        age=triage_input.age,
+        arrival_time=triage_input.intime,
+        presenting_complaint=uhl_complaint_input(triage_input.chiefcomplaint, triage_input.model_complaint_category),
+        temperature=triage_input.temperature,
+        temperature_unit=triage_input.temperature_unit,
+        heartrate=triage_input.heartrate,
+        resprate=triage_input.resprate,
+        o2sat=triage_input.o2sat,
+        sbp=triage_input.sbp,
+        dbp=triage_input.dbp,
+        pain=triage_input.pain,
+    )
+
+
 def _parse_arrival_time(value: object) -> datetime:
     if value is None or str(value).strip() == "":
-        raise UhlServingContractError(
-            "arrival_time is required to derive UHL month/hour inputs"
-        )
+        raise UhlServingContractError("arrival_time is required")
     try:
         parsed = pd.Timestamp(pd.to_datetime(str(value), errors="raise"))
         if parsed.tzinfo is None:
@@ -159,7 +194,7 @@ def _coerce_required_numeric(item: object, field: str, *, low: float, high: floa
     except Exception as exc:
         raise UhlServingContractError(f"{field} is not numeric: {raw!r}") from exc
     if not np.isfinite(value) or value < low or value > high:
-        raise UhlServingContractError(f"{field} must be finite and in {low:g}..{high:g}")
+        raise UhlServingMeasurementRangeError(field, low=low, high=high)
     return value
 
 
@@ -174,9 +209,7 @@ def _temperature_f(item: object) -> float:
         raise UhlServingContractError(f"temperature_unit is not supported: {unit!r}")
     low, high = FEATURE_VALUE_RANGES["temperature"]
     if value_f < low or value_f > high:
-        raise UhlServingContractError(
-            f"temperature must be in {low:g}..{high:g} Fahrenheit after conversion"
-        )
+        raise UhlServingMeasurementRangeError("temperature", low=low, high=high)
     return value_f
 
 

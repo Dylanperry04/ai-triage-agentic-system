@@ -65,6 +65,29 @@ def test_nursing_checklist_is_in_exact_run_and_audit_then_can_only_raise_recomme
     assert state["mts_checklist_requires_assessment"] is False
 
 
+def test_blood_choice_and_hidden_saturation_rule_survive_save_and_reassessment(client):
+    case = uid()
+    path = f"/cases/{case}"
+    body = checklist(client, case)
+    body.update(vomiting_pattern="blood", observations={
+        "o2sat": {"state": "assessed", "value": 93},
+        "on_supplemental_oxygen": {"state": "assessed", "value": False},
+    })
+    saved = client.post(path + "/mts-checklist", headers=headers(), json=body)
+    assert saved.status_code == 200, saved.text
+    reopened = client.get(path + "/mts-checklist", headers=headers()).json()["checklist"]
+    assert reopened["vomiting_pattern"] == "blood"
+    assessed = client.post(path + "/assessments", headers=headers()).json()
+    trace = assessed["mts_assessment"]
+    assert trace["vomiting_pattern"] == "blood"
+    assert "low_spo2" in trace["matched_discriminators"]
+    assert "vomiting_blood" not in trace["matched_discriminators"]
+    assert assessed["mts_checklist_summary"]["select_another_flowchart"] is True
+    from app.storage.workflow_run_repository import read_workflow_run
+    row = read_workflow_run(settings.processed_dir / "workflow_runs.jsonl", assessed["workflow_run_id"], case)
+    assert row["mts_assessment"]["vomiting_pattern"] == "blood"
+
+
 def test_opening_a_case_saves_one_automatic_run_per_observation_version(client):
     from app.storage.workflow_run_repository import read_workflow_runs
 
@@ -146,6 +169,10 @@ def test_repeat_pending_does_not_satisfy_requested_information_and_results_prese
     assert state["last_vitals_updated_at"] == "2026-10-01T09:00:00+00:00"
     request = client.post(f"/cases/{case}/followups", headers=headers(), json={
         "updated_context": "Blood test result recorded at 10:15.",
+        "information_request_at": state["request_timestamp"],
+        "information_responses": [{
+            "field": "Blood test results", "status": "provided", "note": "Result entered with the report.",
+        }],
     })
     assert request.status_code == 200, request.text
     state = request.json()["workflow_state"]
@@ -178,7 +205,7 @@ def test_consultant_observation_handoff_waits_for_exact_assessment(client, monke
     assert escalation.status_code == 200, escalation.text
     requested = client.post(review_url, headers=headers("ed_doctor"), json={
         "review_status": "REQUEST_MORE_INFORMATION", "workflow_run_id": initial["workflow_run_id"],
-        "requested_fields": ["Repeat vital signs"], "review_comment": "Repeat the respiratory rate.",
+        "requested_fields": ["Respiratory rate"], "review_comment": "Repeat the respiratory rate.",
     })
     assert requested.status_code == 200, requested.text
     state = client.get(f"/cases/{case}", headers=headers()).json()["workflow_state"]
@@ -202,6 +229,82 @@ def test_consultant_observation_handoff_waits_for_exact_assessment(client, monke
     assert len(consultant_receipts()) == 1
     client.post(automatic, headers=headers()).raise_for_status()
     assert len(consultant_receipts()) == 1
+
+
+def test_requested_results_are_completed_item_by_item_and_return_to_consultant(client, monkeypatch, tmp_path):
+    from app.storage.rerun_repository import read_reruns
+    monkeypatch.setenv("NOTIFICATION_BACKEND", "sqlite")
+    monkeypatch.setenv("NOTIFICATION_SQLITE_PATH", str(tmp_path / "requested-results.sqlite3"))
+    monkeypatch.setenv("SMS_ENABLED", "false")
+    monkeypatch.setenv("SMS_PUBLISH_ENABLED", "false")
+    case = uid()
+    url = f"/cases/{case}"
+    initial = client.post(f"{url}/assessments?prefer_saved=true", headers=headers()).json()
+    client.post(f"{url}/reviews", headers=headers(), json={
+        "review_status": "ESCALATION_REQUIRED", "workflow_run_id": initial["workflow_run_id"],
+        "review_comment": "Senior assessment requested.",
+    }).raise_for_status()
+    request = client.post(f"{url}/reviews", headers=headers("ed_doctor"), json={
+        "review_status": "REQUEST_MORE_INFORMATION", "workflow_run_id": initial["workflow_run_id"],
+        "requested_fields": ["Blood test results", "ECG", "Blood test results"],
+        "review_comment": "Please record the requested results.",
+    }).json()["workflow_state"]
+    expected_fields = ["Blood test results", "ECG"]
+    assert request["pending_requested_fields"] == expected_fields
+
+    def consultant_receipts():
+        return [n for n in client.get("/notifications", headers=headers("ed_doctor")).json()["notifications"]
+                if n["case_uid"] == case and n["kind"] == "triage_review"]
+
+    unrelated = client.post(f"{url}/followups", headers=headers(), json={
+        "updated_vitals": {"heartrate": 92}, "updated_context": "Updated repeat observations.",
+    }).json()["workflow_state"]
+    assert unrelated["pending_requested_fields"] == expected_fields
+    assert not unrelated["information_response_received_at"]
+    assert consultant_receipts() == []
+    before_report = client.get(f"{url}/assessments/current", headers=headers()).json()["assessment"]
+
+    bloodwork = {"field": "Blood test results", "status": "provided", "note": "Hb 124 g/L."}
+    old_attempt = client.post(f"{url}/followups", headers=headers(), json={
+        "information_request_at": "2026-10-01T10:00:00+00:00", "information_responses": [bloodwork],
+    })
+    assert old_attempt.status_code == 409
+    forbidden = client.post(f"{url}/followups", headers=headers("ed_doctor"), json={
+        "information_request_at": request["request_timestamp"], "information_responses": [bloodwork],
+    })
+    assert forbidden.status_code == 403
+    report_body = {"information_request_at": request["request_timestamp"], "information_responses": [bloodwork]}
+    report = client.post(f"{url}/followups", headers=headers(), json=report_body)
+    assert report.status_code == 200, report.text
+    receipt = report.json()["additional_information"]
+    assert receipt["information_response_count"] == 1
+    assert not receipt["information_request_complete"]
+    assert not receipt["acuity_recomputed_from_structured_inputs"]
+    after_report = client.get(f"{url}/assessments/current", headers=headers()).json()["assessment"]
+    assert before_report["workflow_run_id"] != after_report["workflow_run_id"]
+    assert before_report["class_probabilities"] == after_report["class_probabilities"]
+    assert report.json()["workflow_state"]["pending_requested_fields"] == ["ECG"]
+    assert consultant_receipts() == []
+    assert client.post(f"{url}/followups", headers=headers(), json=report_body).status_code == 409
+
+    completion = client.post(f"{url}/followups", headers=headers(), json={
+        "information_request_at": request["request_timestamp"],
+        "information_responses": [{"field": "ECG", "status": "unavailable", "note": "Tracing unavailable."}],
+    })
+    assert completion.status_code == 200, completion.text
+    assert completion.json()["additional_information"]["information_request_complete"]
+    state = client.get(url, headers=headers("ed_doctor")).json()["workflow_state"]
+    assert state["pending_requested_fields"] == []
+    assert state["reassessment_target_role"] == "ed_doctor"
+    assert state["escalation_status"] == "requested"
+    assert [entry["status"] for entry in state["information_responses"]] == ["provided", "unavailable"]
+    assert state["information_responses"][0]["note"] == "Hb 124 g/L."
+    assert state["information_responses"][0]["workflow_run_id"] == after_report["workflow_run_id"]
+    assert state["information_responses"][1]["workflow_run_id"] == state["latest_workflow_run_id"]
+    assert len(consultant_receipts()) == 1
+    reruns = read_reruns(settings.processed_dir / "workflow_reruns.jsonl")
+    persisted_report = next(r for r in reruns if r.workflow_run_id == after_report["workflow_run_id"])
+    assert persisted_report.information_responses == state["information_responses"][:1]
 
 
 def test_saved_explanation_records_verified_drivers_from_the_actual_model(client, monkeypatch):
@@ -501,19 +604,164 @@ def test_incomplete_acceptance_requires_explicit_exception_and_rejects_stale_run
     denied = client.post(f'/cases/{case}/reviews', headers=headers(), json=review)
     assert denied.status_code == 422, denied.text
     review['assessment_exception_reason'] = 'Test exception: unavailable observations acknowledged'
+    # The category entered by a caller must not override the decision linked
+    # to the saved workflow run or appear as a second category in audit.
+    review["clinician_decision"] = "Client supplied category"
     accepted = client.post(f'/cases/{case}/reviews', headers=headers(), json=review)
     assert accepted.status_code == 200, accepted.text
     state = client.get(f'/cases/{case}', headers=headers()).json()['workflow_state']
     assert state['assessment_exception_reason'] == review['assessment_exception_reason']
+    assert state["assigned_acuity"] == result["final_acuity"]
+    assert state["case_status"] == "accepted"
+    triage_queue = client.get("/workflow/queue?status=new_unreviewed", headers=headers()).json()["rows"]
+    review_queue = client.get("/workflow/queue?status=accepted", headers=headers()).json()["rows"]
+    assert case not in {row["case_uid"] for row in triage_queue}
+    assert next(row for row in review_queue if row["case_uid"] == case)["assigned_acuity"] == result["final_acuity"]
+    from app.storage.human_review_repository import read_human_reviews
+    record = read_human_reviews(settings.processed_dir / "human_reviews.jsonl", strict=True)[0]
+    assert record.clinician_decision == result["final_category"]
+    assert record.final_clinician_acuity == result["final_acuity"]
     assert client.post(f'/cases/{case}/mts-checklist', headers=headers(), json=checklist(client, case)).status_code == 200
     assert client.post(f'/cases/{case}/reviews', headers=headers(), json=review).status_code == 409
+
+
+def test_confirmation_rejects_a_run_from_an_old_policy(client, monkeypatch):
+    from app.rules import decision_policy
+
+    case = uid()
+    result = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    policy = decision_policy.system_identity()
+    monkeypatch.setattr(decision_policy, "system_identity", lambda: {
+        **policy, "system_policy_sha256": "f" * 64
+    })
+    submitted = client.post(f"/cases/{case}/reviews", headers=headers(), json={
+        "workflow_run_id": result["workflow_run_id"],
+        "review_status": "ACCEPTED_AS_PRESENTED",
+        "assessment_exception_reason": "Pending findings acknowledged",
+    })
+    assert submitted.status_code == 409
+    assert "out of date" in submitted.json()["detail"]
+
+
+def test_checklist_analytics_tracks_measured_values_and_exact_assessment(client):
+    case = uid()
+    initial = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    body = checklist(client, case)
+    body["observations"]["temperature"] = {"state": "assessed", "value": 37.5}
+    body["observations"]["heartrate"] = {"state": "assessed", "value": 92}
+    response = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=body)
+    assert response.status_code == 200, response.text
+    observation_revision = response.json()["revision"]
+    saved_open = client.get(f"/cases/{case}/assessments/current", headers=headers()).json()
+    assert saved_open["assessment"] is None
+
+    def analytics():
+        payload = client.get("/audit/dashboard", headers=headers("security_admin")).json()
+        series = next(record for record in payload["aggregations"]["patient_trends"]
+                      if record["case_uid"] == case)
+        observation = next(record for record in payload["entries"] if record.get("reassessment_event"))
+        return series, observation
+
+    pending_series, observation = analytics()
+    assert observation["reassessment_workflow_run_id"] is None
+    assert pending_series["events"][0]["new_acuity"] is None
+    assert observation["previous_workflow_run_id"] == initial["workflow_run_id"]
+
+    assessed = client.post(f"/cases/{case}/assessments?prefer_saved=true", headers=headers()).json()
+    assert assessed["mts_assessment"]["checklist_revision"] == observation_revision
+    assert assessed["workflow_state"]["review_status"] == "reassessment_complete"
+    trend, observation = analytics()
+    assert trend["reassessment_count"] == 1
+    assert observation["reassessment_workflow_run_id"] == assessed["workflow_run_id"]
+    assert observation["timestamp_utc"] != observation["reassessment_at"]
+    assert trend["advisory_acuity_series"][-1]["timestamp_utc"] == assessed["assessment_timestamp_utc"]
+    temp = next(series for series in trend["vital_series"] if series["field"] == "temperature")
+    assert temp["points"][-1]["value"] == pytest.approx(99.5)
+    assert temp["points"][-1]["timestamp_utc"] == observation["timestamp_utc"]
+    repeats = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    assert repeats["workflow_run_id"] != assessed["workflow_run_id"]
+    assert analytics()[1]["reassessment_workflow_run_id"] == assessed["workflow_run_id"]
+
+
+def test_followup_with_old_observation_version_cannot_replace_newer_values(client):
+    case = uid()
+    url = f"/cases/{case}/followups"
+    body = {"updated_vitals": {"heartrate": 92}, "expected_observations_at": None}
+    response = client.post(url, headers=headers(), json=body)
+    assert response.status_code == 200, response.text
+    body["updated_vitals"]["heartrate"] = 120
+    assert client.post(url, headers=headers(), json=body).status_code == 409
+    case_data = client.get(f"/cases/{case}", headers=headers()).json()
+    state = case_data["workflow_state"]
+    assert state["latest_triage_updates"]["heartrate"] == 92
+    assert not state.get("information_response_received_at")
+
+
+def test_nonclinical_queue_permission_keeps_work_status_without_case_content(client):
+    from app.api.case_routes import _append_workflow_state, _workflow_state_for_caller
+    from app.security.identity import AuthContext
+
+    case = uid()
+    state = {
+        "case_uid": case, "case_status": "escalation_requested", "escalation_status": "requested",
+        "escalation_reason": "Supporting narrative for the receiving clinician",
+        "latest_triage_updates": {"heartrate": 92, "chiefcomplaint": "clinical detail"},
+        "mts_checklist": {"observations": {"shock": {"state": "not_assessed"}}},
+        "checklist_observation_event": {"previous_acuity": 3},
+    }
+    _append_workflow_state(state)
+    governance = headers("governance_auditor")
+    assert client.get(f"/cases/{case}", headers=governance).status_code == 403
+    rows = client.get("/workflow/queue?status=escalation_requested", headers=governance).json()["rows"]
+    row = next(item for item in rows if item["case_uid"] == case)
+    assert row["workflow_status"] == "escalation_requested"
+    assert row["escalation_status"] == "requested"
+    assert "escalation_reason" not in row
+    assert "patient_display_label" not in row and "encounter_display_label" not in row
+    nurse_rows = client.get("/workflow/queue?status=escalation_requested", headers=headers()).json()["rows"]
+    nurse_row = next(item for item in nurse_rows if item["case_uid"] == case)
+    assert nurse_row["escalation_reason"] == state["escalation_reason"]
+    assert nurse_row["patient_display_label"]
+    ctx = AuthContext(authenticated=True, roles=["governance_auditor"])
+    assert _workflow_state_for_caller(state, ctx) == {
+        "case_uid": case, "case_status": "escalation_requested", "escalation_status": "requested",
+    }
+
+
+def test_followup_audit_attempt_is_excluded_until_case_projection_succeeds(client, monkeypatch):
+    from fastapi import HTTPException
+    from app.api import case_routes
+    case = uid()
+    url = f"/cases/{case}/followups"
+    body = {"updated_vitals": {"heartrate": 92}, "expected_observations_at": None}
+    initial = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    original = case_routes._append_workflow_state
+
+    def interrupted(state):
+        if state.get("last_action") == "FOLLOWUP_REASSESSMENT":
+            raise HTTPException(503, "Simulated state interruption")
+        return original(state)
+
+    with monkeypatch.context() as edit:
+        edit.setattr(case_routes, "_append_workflow_state", interrupted)
+        assert client.post(url, headers=headers(), json=body).status_code == 503
+    current = client.get(f"/cases/{case}/assessments/current", headers=headers()).json()
+    assert current["assessment"]["workflow_run_id"] == initial["workflow_run_id"]
+    before_retry = client.get("/audit/dashboard", headers=headers("security_admin")).json()
+    assert not before_retry["aggregations"]["patient_trends"]
+    assert any(row["record_kind"] == "workflow_rerun_attempt" for row in before_retry["entries"])
+    retry = client.post(url, headers=headers(), json=body)
+    assert retry.status_code == 200, retry.text
+    after_retry = client.get("/audit/dashboard", headers=headers("security_admin")).json()
+    assert after_retry["aggregations"]["patient_trends"][0]["reassessment_count"] == 1
 
 
 def test_checklist_measurements_share_clock_provenance_and_requested_information_handoff(client):
     from app.api.case_routes import _append_workflow_state, _latest_workflow_state
     case = uid()
     _append_workflow_state({'case_uid': case, 'case_status': 'request_more_info', 'requesting_role': 'ed_doctor',
-        'request_timestamp': '2026-10-01T10:00:00+00:00', 'last_vitals_updated_at': '2026-10-01T09:00:00+00:00',
+        'request_timestamp': '2026-10-01T10:00:00+00:00', 'requested_fields': ['Heart rate'],
+        'last_vitals_updated_at': '2026-10-01T09:00:00+00:00',
         'overdue_vitals_alert_active': True})
     body = checklist(client, case)
     body['observations']['heartrate'] = {'state': 'assessed', 'value': 90}

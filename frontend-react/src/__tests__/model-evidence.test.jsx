@@ -58,6 +58,6 @@ it("shows the safeguard-adjusted age rates and the adult denominator", async () 
   expect(cells("65–74")).toEqual(["0", "—", "—"]);
   expect(cells("75+")).toEqual(["5", "0.0%", "40.0%"]);
   expect(cells("Overall (16+)")).toEqual(["125", "36.8%", "16.8%"]);
-  expect(within(section).getByText(/synthetic test replay · estimated reference labels · ML \+ vital safeguard/i)).toBeTruthy();
+  expect(within(section).getByText(/held-out replay · generated observations · estimated reference labels · ML \+ vital safeguard/i)).toBeTruthy();
   expect(within(section).getByText(/25 cases under 16 are excluded from this table\./i)).toBeTruthy();
 });

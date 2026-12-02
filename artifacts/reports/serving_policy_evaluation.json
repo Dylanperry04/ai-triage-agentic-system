@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-01T14:17:04.301965+00:00",
+  "generated_at_utc": "2026-12-02T13:30:02.777965+00:00",
   "scope": "Post-hoc replay of previously accessed synthetic TEST rows; estimated labels; not independent clinical validation",
   "model_sha256": "7dddf3cc673f5598d73d7e6d56546cad49639edcae77b44b17b677f0b0d1395b",
   "dataset_sha256": "f3a6b4b8c7ee081fc02c924978ee1c5ecb5d7ebffbd32a2058d10cbd1bf1cd5c",
@@ -13,13 +13,13 @@
       "threshold": 0.25,
       "description": "Modal class; choose the most urgent higher class with individual probability >= 0.25"
     },
-    "input_processing_sha256": "14f793e7dbb988e1d60d32fde221d6c00698c5caee5cfc0488f0a2c86ba36461",
-    "serving_sha256": "a51930bd82aae1e2d34ae84f5ca4105c2de6daa8815762589de231261d0866b7",
+    "input_processing_sha256": "10198fac9387aa73795175651c4c2e202ab0e3233de0ccca8b6ebe07a0794091",
+    "serving_sha256": "d2e62c7fc10a62b77aedcb4cd787b37e35a004a1e0fe0751fbde3e3a2195ab68",
     "safety_sha256": "503011cf866cec0b896e1cecc1fd5187e0276367f99c37272ba8b9665656e30d",
-    "mts_execution_sha256": "d531e0ee9fa68707aa11edf13702bb9e4786285aeb2987143c86985e3a07695f",
-    "hybrid_sha256": "5bd928f471bf23e27f5c7ca16c4f308c412fd8d67a5317735f6b00a58362a3f3",
-    "system_policy_sha256": "aa1f780779c25ba8e2207e7cab0d404abe6ab6f900d6e45c12c649fb19d53fbe",
-    "application_revision": "179de7e3fa9b8e48f723dd01e35cfa41e6f92270e91133590d33fe254f45ff11"
+    "mts_execution_sha256": "d2edc2840831a8226362087f2e81c954507fbb970e4fdbf43181894527756b86",
+    "hybrid_sha256": "85f8d3f81386ea8420b2d6b9d3adbf33eb2e9699dff6abe07eb4c0d69e490f75",
+    "system_policy_sha256": "67a50fcecb4eccdffc89251b688db89eb0ce7b955d3cd14603d3c2bc04f9802b",
+    "application_revision": "1b84c6f7967ecce6eb2107882f7a46a46a535434ba6c266dd70891f357b82703"
   },
   "evaluated_rows": 116576,
   "fitted_serving_domain_verified": true,

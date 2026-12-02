@@ -1,13 +1,13 @@
 import React, { useState } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup, act, within } from "@testing-library/react";
-import Triage, { AdvisoryPanel, CaseDetail, MultiAgentExplanation } from "../views/Triage.jsx";
+import Triage, { AdvisoryPanel, CaseDetail, MultiAgentExplanation, ReassessModal } from "../views/Triage.jsx";
 import DiscriminatorEvidence from "../DiscriminatorEvidence.jsx";
 import { api, decisions } from "../api.js";
 import { T } from "../theme.js";
 import { checklistResponse } from "./mts-fixtures.js";
 
-vi.mock("../api.js", () => ({ api: { mtsChecklist: vi.fn(), getCase: vi.fn(), currentAssessment: vi.fn(), previewAssessment: vi.fn(), runAssessment: vi.fn(), ensureAssessment: vi.fn(), multiagentExplainCase: vi.fn() }, decisions: { accept: vi.fn() } }));
+vi.mock("../api.js", () => ({ api: { mtsChecklist: vi.fn(), getCase: vi.fn(), currentAssessment: vi.fn(), previewAssessment: vi.fn(), runAssessment: vi.fn(), ensureAssessment: vi.fn(), multiagentExplainCase: vi.fn(), intakeOptions: vi.fn(), followupCase: vi.fn() }, decisions: { accept: vi.fn(), override: vi.fn() } }));
 const deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
 const rows = ["a", "b"].map((uid) => ({ case_uid: uid, patient_display_label: `Patient ${uid}`, triage: { chiefcomplaint: `Complaint ${uid}` }, workflow_state: { case_status: "new_unreviewed" } }));
 const assessment = (extra = {}) => ({ final_category: "Urgent (Yellow)", predicted_acuity: 3, ml_prediction_available: true, mts_assessment: { assessment_complete: true }, ...extra });
@@ -23,30 +23,101 @@ beforeEach(() => {
   api.currentAssessment.mockResolvedValue({ assessment: null });
   api.ensureAssessment.mockImplementation(async (uid) => assessment({ case_uid: uid, workflow_run_id: uid === "a" ? "run-current" : `run-${uid}` }));
   decisions.accept.mockResolvedValue({});
+  decisions.override.mockResolvedValue({});
+  api.intakeOptions.mockResolvedValue({ complaint_categories: [] });
 });
 afterEach(cleanup);
 
 it("keeps a dirty patient's draft until the in-page discard dialog is confirmed", async () => {
   render(<Harness access={[...permissions, "can_record_mts_checklist"]} />);
-  fireEvent.change(await screen.findByLabelText("Airway compromise"), { target: { value: "present" } });
+  fireEvent.click(await screen.findByLabelText("Airway compromise · Present"));
   fireEvent.click(screen.getByRole("button", { name: "Open Patient b" }));
   expect(screen.getByRole("dialog", { name: "Discard unsaved checklist changes?" })).toBeTruthy();
   expect(api.getCase).not.toHaveBeenCalledWith("b");
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
-  expect(screen.getByLabelText("Airway compromise").value).toBe("present");
+  expect(screen.getByLabelText("Airway compromise · Present").getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "Open Patient b" }));
   fireEvent.click(screen.getByRole("button", { name: "Discard and switch patient" }));
   await waitFor(() => expect(api.getCase).toHaveBeenCalledWith("b"));
-  await waitFor(() => expect(screen.getByLabelText("Airway compromise").value).toBe("not_assessed"));
+  await waitFor(() => expect(screen.getByLabelText("Airway compromise · Not assessed").getAttribute("aria-pressed")).toBe("true"));
 });
 
 describe("assessment evidence and probability", () => {
+  it("keeps the more urgent recommendation until the nurse records the lower completed chart category and reason", async () => {
+    api.ensureAssessment.mockResolvedValueOnce(assessment({
+      case_uid: "a", workflow_run_id: "run-1",
+      mts_assessment: { assessment_complete: true, priority: 4 },
+    }));
+    render(<Harness access={[...permissions, "can_override_acuity"]} />);
+    expect(await screen.findByRole("button", { name: "Confirm Acuity 3" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Use flowchart acuity…" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Acuity 4" }).getAttribute("aria-pressed")).toBe("true");
+    const submit = within(dialog).getByRole("button", { name: "Record Acuity 4" });
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "Completed chart and repeated observation reviewed." } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(decisions.override).toHaveBeenCalledWith("a", expect.objectContaining({
+      workflowRunId: "run-1", finalAcuity: 4, reason: "Completed chart and repeated observation reviewed.",
+    })));
+  });
+
+  it("records the selected blood result and leaves an unanswered ECG pending", async () => {
+    const stamp = "2026-12-01T14:10:00Z";
+    const state = { request_timestamp: stamp, requested_fields: ["Blood test results", "ECG"] };
+    api.followupCase.mockResolvedValue({
+      additional_information: { information_response_count: 1 },
+      workflow_state: { ...state, pending_requested_fields: ["ECG"] },
+    });
+    render(<ReassessModal c={{ ...rows[0], workflow_state: state }} allowVitals={false}
+      onClose={() => {}} onDone={() => {}} toast={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Blood test results response"), { target: { value: "provided" } });
+    const save = screen.getByRole("button", { name: "Save & reassess" });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Blood test results result or reason"), { target: { value: "Blood report reviewed at 14:15." } });
+    fireEvent.click(save);
+    expect(await screen.findByText(/Still pending: ECG/)).toBeTruthy();
+    expect(api.followupCase).toHaveBeenCalledWith("a", expect.objectContaining({
+      information_request_at: stamp, updated_vitals: {},
+      information_responses: [{ field: "Blood test results", status: "provided", note: "Blood report reviewed at 14:15." }],
+    }));
+  });
+
+  it("runs a fresh prediction when the saved run recorded a technical failure", async () => {
+    api.ensureAssessment.mockResolvedValueOnce(assessment({
+      case_uid: "a", workflow_run_id: "unavailable", ml_prediction_available: false,
+    }));
+    api.runAssessment.mockResolvedValueOnce(assessment({ case_uid: "a", workflow_run_id: "recovered" }));
+    render(<Harness />);
+    fireEvent.click(await screen.findByText("Model details"));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry prediction" }));
+    await waitFor(() => expect(api.runAssessment).toHaveBeenCalledExactlyOnceWith("a"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry prediction" })).toBeNull());
+    expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
+  });
+
   it("shows an unavailable result as unassigned rather than Acuity 5", () => {
-    render(<AdvisoryPanel c={rows[0]} assessment={{ final_category: "None", ml_prediction_available: false }} />);
+    render(<AdvisoryPanel c={rows[0]} assessment={{ final_category: "None", ml_prediction_available: false }}
+      workflowRunId="saved-run" canAccept canOverride />);
     expect(screen.getByText("Awaiting assessment")).toBeTruthy();
     expect(screen.getByText("No acuity assigned")).toBeTruthy();
+    expect(screen.getByText(/Check the observations and MTS checklist/).textContent).toContain("Use Assign acuity to record your decision.");
+    expect(screen.getByRole("button", { name: "Assign acuity…" }).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Confirm acuity" }).disabled).toBe(true);
     expect(screen.queryByText("Non-urgent")).toBeNull();
     expect(screen.queryByText("Acuity 5")).toBeNull();
+  });
+  it("shows the checklist status in the recommendation without repeating its pending items", () => {
+    render(<AdvisoryPanel c={rows[0]} assessment={assessment({
+      mts_checklist_summary: {
+        state: "pending_input", flowchart_label: "Chest pain",
+        pending_discriminators: [{ id: "low_spo2", label: "Low SpO2", state: "repeat_pending" }],
+      },
+    })} />);
+    expect(screen.getByText("MTS checklist pending input")).toBeTruthy();
+    expect(screen.getByText("Chest pain")).toBeTruthy();
+    expect(screen.queryByText(/discriminators? awaiting input/)).toBeNull();
+    expect(screen.queryByText("Low SpO2 · Repeat check pending")).toBeNull();
   });
   it("shows the assigned class probability instead of modal confidence after a policy change", () => {
     render(<AdvisoryPanel c={rows[0]} assessment={assessment({ top_class_confidence: 0.42, argmax_acuity: 4, class_probabilities: { 3: 0.31, 4: 0.42 } })} />);
@@ -78,16 +149,20 @@ describe("assessment evidence and probability", () => {
     expect(within(full).getByText("Not matched")).toBeTruthy();
     expect(within(full).getByText("Not assessed")).toBeTruthy();
     expect(within(full).getByText(/Observation unavailable/)).toBeTruthy();
-    expect(screen.getByText(/Missing observations are not negative findings/)).toBeTruthy();
+    expect(screen.getByText(/Vitals awaiting input.*systolic blood pressure/)).toBeTruthy();
     expect(screen.getByText(/Threshold rule raised the model estimate from Acuity 4 to Acuity 3/)).toBeTruthy();
     expect(screen.queryByText(/not the official MTS discriminators/)).toBeNull();
   });
   it("keeps systolic and diastolic source measurements separate and does not assert a nursing assessment", async () => {
     render(<CaseDetail c={{ ...rows[0], triage: { sbp: 230, dbp: 110 } }} />);
-    expect(await screen.findByDisplayValue("230")).toHaveProperty("disabled", true);
-    expect(screen.getByDisplayValue("110")).toHaveProperty("disabled", true);
-    expect(screen.getByRole("combobox", { name: "Systolic blood pressure status" }).value).toBe("source_recorded");
-    expect(screen.getByRole("combobox", { name: "Airway compromise" }).value).toBe("not_assessed");
+    expect((await screen.findByText("Vitals and pain score")).closest("details").open).toBe(true);
+    const systolic = screen.getByText("Systolic blood pressure", { selector: "legend" }).closest("fieldset");
+    const diastolic = screen.getByText("Diastolic blood pressure", { selector: "legend" }).closest("fieldset");
+    expect(within(systolic).getByText("Recorded: 230 mmHg")).toBeTruthy();
+    expect(within(diastolic).getByText("Recorded: 110 mmHg")).toBeTruthy();
+    expect(within(systolic).getByRole("button", { name: "Systolic blood pressure · Use recorded reading" })
+      .getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Airway compromise · Not assessed" }).getAttribute("aria-pressed")).toBe("true");
   });
   it("preserves a threshold-adjacent observation without rounding it across the criterion", () => {
     const rule = { code: "LOW", label: "Low oxygen saturation", observed_value: 84.999, unit: "%", criterion: "< 85 %", operator: "<", threshold: 85, status: "matched" };
@@ -105,7 +180,7 @@ describe("asynchronous patient/run isolation", () => {
   it("restores the exact saved assessment on initial landing without logging a new run", async () => {
     api.ensureAssessment.mockResolvedValueOnce(assessment({ workflow_run_id: "saved-initial", saved_assessment: true }));
     render(<Harness />);
-    const accept = await screen.findByRole("button", { name: "Accept & log Acuity 3" });
+    const accept = await screen.findByRole("button", { name: "Confirm Acuity 3" });
     expect(accept.disabled).toBe(false);
     expect(api.ensureAssessment).toHaveBeenCalledExactlyOnceWith("a");
     expect(api.previewAssessment).not.toHaveBeenCalled();
@@ -137,7 +212,7 @@ describe("asynchronous patient/run isolation", () => {
     api.ensureAssessment.mockRejectedValueOnce(new Error("Evidence read failed"));
     render(<Harness />);
     const retry = await screen.findByRole("button", { name: "Try assessment again" });
-    expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm Acuity 3" })).toBeNull();
     expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(true);
     fireEvent.click(retry);
     await waitFor(() => expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(false));
@@ -146,13 +221,13 @@ describe("asynchronous patient/run isolation", () => {
   it("invalidates a logged estimate when another staff member records newer observations", async () => {
     const props = { cases: rows, selectedUid: "a", setSelectedUid: vi.fn(), permissions, toast: vi.fn(), refresh: vi.fn() };
     const { rerender } = render(<Triage {...props} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Accept & log Acuity 3" }).disabled).toBe(false));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm Acuity 3" }).disabled).toBe(false));
     api.ensureAssessment.mockResolvedValueOnce(assessment({ final_category: "Immediate (Red)", predicted_acuity: 1, workflow_run_id: "new-observations" }));
     const updatedRows = rows.map((row) => row.case_uid === "a" ? { ...row, workflow_state: { ...row.workflow_state, updated_at_utc: "2026-10-26T19:00:00Z", latest_triage_updates_at: "2026-10-26T19:00:00Z" } } : row);
     rerender(<Triage {...props} cases={updatedRows} />);
-    const accept = await screen.findByRole("button", { name: "Accept & log Acuity 1" });
+    const accept = await screen.findByRole("button", { name: "Confirm Acuity 1" });
     expect(accept.disabled).toBe(false);
-    expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm Acuity 3" })).toBeNull();
     expect(api.ensureAssessment).toHaveBeenCalledTimes(2);
   });
   it("rejects a late assessment after observations change and submits only the displayed run", async () => {
@@ -163,10 +238,10 @@ describe("asynchronous patient/run isolation", () => {
     await waitFor(() => expect(api.ensureAssessment).toHaveBeenCalledWith("a"));
     const updatedRows = rows.map((row) => row.case_uid === "a" ? { ...row, workflow_state: { ...row.workflow_state, latest_triage_updates_at: "2026-10-26T19:00:00Z" } } : row);
     rerender(<Triage {...props} cases={updatedRows} />);
-    const accept = await screen.findByRole("button", { name: "Accept & log Acuity 3" });
+    const accept = await screen.findByRole("button", { name: "Confirm Acuity 3" });
     expect(accept.disabled).toBe(false);
     await act(async () => old.resolve(assessment({ final_category: "Standard (Green)", predicted_acuity: 4, workflow_run_id: "run-stale" })));
-    expect(screen.queryByRole("button", { name: "Accept & log Acuity 4" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm Acuity 4" })).toBeNull();
     fireEvent.click(accept);
     await waitFor(() => expect(decisions.accept).toHaveBeenCalledWith("a", { workflowRunId: "run-current", systemPrediction: "Urgent (Yellow)" }));
   });
@@ -175,7 +250,7 @@ describe("asynchronous patient/run isolation", () => {
     api.ensureAssessment.mockResolvedValueOnce(assessment({ preview: true }));
     render(<Harness />);
     expect(await screen.findByText(/A saved assessment could not be linked/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm Acuity 3" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Run assessment" })).toBeNull();
     expect(screen.getByRole("button", { name: "Explain this decision" }).disabled).toBe(true);
   });
@@ -272,12 +347,74 @@ describe("asynchronous patient/run isolation", () => {
 
 it("blocks acceptance and override while checklist changes are unsaved", () => {
   render(<AdvisoryPanel c={rows[0]} assessment={assessment()} workflowRunId="saved-run" canAccept canOverride checklistDirty />);
-  expect(screen.getByRole("button", { name: "Accept & log Acuity 3" }).disabled).toBe(true);
+  expect(screen.getByRole("button", { name: "Confirm Acuity 3" }).disabled).toBe(true);
   expect(screen.getByRole("button", { name: "Override…" }).disabled).toBe(true);
 });
 
-it("makes incomplete acceptance an explicit exception action", () => {
-  render(<AdvisoryPanel c={rows[0]} assessment={assessment({ mts_assessment: { assessment_complete: false } })} workflowRunId="saved-run" canAccept />);
-  expect(screen.queryByRole("button", { name: "Accept & log Acuity 3" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Record assessment exception…" }).disabled).toBe(false);
+it("offers confirmation for pending MTS input and records a reason with the exact current run", async () => {
+  api.ensureAssessment.mockResolvedValueOnce(assessment({
+    workflow_run_id: "run-current",
+    mts_assessment: { assessment_complete: false },
+    mts_checklist_summary: { state: "pending_input", pending_discriminators: [
+      { id: "spo2", label: "Oxygen saturation", state: "repeat_pending" },
+    ] },
+  }));
+  render(<Harness />);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm Acuity 3" }));
+  const dialog = screen.getByRole("dialog", { name: "Confirm Acuity 3 with pending MTS input" });
+  expect(within(dialog).getByText("Oxygen saturation · Repeat check pending")).toBeTruthy();
+  const submit = within(dialog).getByRole("button", { name: "Confirm acuity with reason" });
+  expect(submit.disabled).toBe(true);
+  expect(decisions.accept).not.toHaveBeenCalled();
+  fireEvent.change(within(dialog).getByLabelText("Assessment exception reason"), { target: { value: "Monitoring while waiting for the repeat measurement." } });
+  fireEvent.click(submit);
+  await waitFor(() => expect(decisions.accept).toHaveBeenCalledWith("a", {
+    workflowRunId: "run-current",
+    systemPrediction: "Urgent (Yellow)",
+    exceptionReason: "Monitoring while waiting for the repeat measurement.",
+  }));
+});
+
+it("keeps a valid rules acuity prominent and puts unavailable model details behind a disclosure", () => {
+  render(<AdvisoryPanel c={rows[0]} assessment={assessment({
+    ml_prediction_available: false,
+    model_note: "Raw provider failure or prior warning",
+    prediction_input_guidance: "Choose a supported prediction category.",
+    assigned_acuity_probability: 0.9,
+    class_probabilities: { 3: 0.9 },
+  })} workflowRunId="saved-run" canAccept />);
+  expect(screen.getByText("Urgent")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Confirm Acuity 3" }).disabled).toBe(false);
+  const modelDetails = screen.getByText("Model details");
+  const disclosure = modelDetails.closest("details");
+  expect(disclosure.open).toBe(false);
+  expect(screen.queryByText(/Prediction unavailable for the current assessment|Rules-based estimate|The displayed recommendation comes from/)).toBeNull();
+  fireEvent.click(modelDetails);
+  expect(disclosure.open).toBe(true);
+  expect(within(disclosure).getByText("Model estimate unavailable.")).toBeTruthy();
+  expect(within(disclosure).getByText("Choose a supported prediction category.")).toBeTruthy();
+  expect(screen.queryByText("90.0%")).toBeNull();
+  expect(screen.queryByText("Raw provider failure or prior warning")).toBeNull();
+});
+
+it("blocks a pending confirmation if a different assessment is saved before submission", async () => {
+  api.ensureAssessment.mockResolvedValueOnce(assessment({
+    case_uid: "a", workflow_run_id: "original-run", mts_assessment: { assessment_complete: false },
+  })).mockResolvedValueOnce(assessment({
+    case_uid: "a", workflow_run_id: "updated-run", mts_assessment: { assessment_complete: false },
+  }));
+  const props = { cases: rows, selectedUid: "a", setSelectedUid: vi.fn(), permissions, toast: vi.fn(), refresh: vi.fn() };
+  const { rerender } = render(<Triage {...props} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm Acuity 3" }));
+  const confirm = screen.getByRole("button", { name: "Confirm acuity with reason" });
+  fireEvent.change(screen.getByLabelText("Assessment exception reason"), { target: { value: "Repeat observation pending." } });
+  expect(confirm.disabled).toBe(false);
+  const updatedRows = rows.map(row => row.case_uid === "a" ? {
+    ...row, workflow_state: { latest_workflow_run_id: "updated-run", latest_assessment_at: "2026-10-26T19:00:00Z" },
+  } : row);
+  rerender(<Triage {...props} cases={updatedRows} />);
+  await screen.findByText(/The saved assessment has changed/);
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(decisions.accept).not.toHaveBeenCalled();
 });

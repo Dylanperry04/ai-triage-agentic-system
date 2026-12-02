@@ -480,7 +480,7 @@ class UhlCaseRepository:
             "retrospective_metadata": {},
             "synthetic_demo": True,
             "demo_data_notice": (
-                "UHL synthetic research case. Not real patient data and not for clinical use."
+                "Preloaded UHL research case with generated vital signs and an estimated category."
             ),
         }
 

@@ -45,6 +45,7 @@ class MTSChecklist(BaseModel):
     flowchart_confirmed: StrictBool
     selection_reason: str = Field(default="", max_length=1000)
     observations: dict[str, MTSObservation] = Field(default_factory=dict, max_length=100)
+    vomiting_pattern: Literal["none", "regular", "persistent", "blood"] | None = None
     notes: str = Field(default="", max_length=2000)
     expected_revision: str | None = Field(default=None, max_length=100)
     expected_observations_at: str | None = Field(default=None, max_length=100)
@@ -86,4 +87,19 @@ class MTSChecklist(BaseModel):
                         raise ValueError("Measurements require a finite numeric value")
                     if not definition["min"] <= observation.value <= definition["max"]:
                         raise ValueError("Measurement outside the supported input range: " + key)
+        if self.vomiting_pattern is not None:
+            current_vomiting = {
+                "vomiting": self.vomiting_pattern != "none",
+                "persistent_vomiting": None if self.vomiting_pattern == "blood" else self.vomiting_pattern == "persistent",
+                "vomiting_blood": self.vomiting_pattern == "blood",
+            }
+            if self.vomiting_pattern != "blood" and "vomiting" not in findings:
+                raise ValueError("This flowchart does not ask about vomiting")
+            for key, value in current_vomiting.items():
+                if key in findings:
+                    if key == "persistent_vomiting" and value is None and key in self.observations:
+                        continue
+                    self.observations[key] = MTSObservation(
+                        state="not_assessed" if value is None else "assessed", value=value,
+                    )
         return self

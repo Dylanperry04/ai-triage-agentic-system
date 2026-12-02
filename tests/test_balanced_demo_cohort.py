@@ -44,7 +44,7 @@ def test_balanced_demo_is_pinned_and_serves_reproducible_supported_and_abstainin
     from app.api.safe_dto import safe_clinical_case_view
     case = repository.list_cases(limit=1)["cases"][0]
     view = safe_clinical_case_view(case["case_uid"], DATASET_SOURCE, case)
-    assert view["is_curated_demo"] and "no independent clinical reference" in view["demo_data_notice"]
+    assert view["is_curated_demo"] and "Independent clinical references are pending" in view["demo_data_notice"]
     assert "source_estimated_acuity" not in str(view)
 
 

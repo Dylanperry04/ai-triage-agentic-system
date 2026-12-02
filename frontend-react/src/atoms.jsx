@@ -19,7 +19,6 @@ export const GlobalStyle = () => (
     .clickable:hover { transform: translateY(-1px); }
     .mts-savebar { position: sticky; top: -20px; z-index: 3; background: #fff; border-block: 1px solid #DDE3E7; padding: 8px 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .mts-savebar > div[role="status"] { font-size: 12px; color: #41665B; }
-    .mts-checklist-progress { background: #F4F7F8; border-radius: 6px; font-size: 12px; padding: 6px 8px; margin: 4px 0 6px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
     .mts-observation-table td { padding: 5px 2px; }
     .mts-observation-table input, .mts-observation-table select { min-height: 32px; }
     .observations-workspace .triage-detail { max-width: 1100px; }

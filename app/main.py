@@ -439,11 +439,13 @@ def _system_meta_payload():
 app.include_router(health_router)
 # Canonical case_uid-keyed API (the public surface) + status endpoints.
 from app.api.case_routes import router as case_router
+from app.api.intake_routes import router as intake_router
 from app.api.status_routes import router as status_router
 from app.api.session_routes import router as session_router
 from app.api.notification_routes import router as notification_router
 from app.api.retraining_routes import router as retraining_router
 app.include_router(case_router)
+app.include_router(intake_router)
 app.include_router(status_router)
 app.include_router(session_router)
 app.include_router(notification_router)

@@ -12,11 +12,11 @@ const patient = { case_uid: "ui-fixture" };
 beforeEach(() => { vi.resetAllMocks(); api.mtsChecklist.mockResolvedValue(checklistResponse()); });
 afterEach(cleanup);
 
-it("places the save control and Immediate findings before measurements", async () => {
+it("places the save control and high-priority findings before measurements", async () => {
   render(<MTSChecklist c={patient} permissions={permissions} />);
-  const save = await screen.findByRole("button", { name: "Save and reassess" });
-  const finding = screen.getByLabelText("Airway compromise");
-  const measurement = screen.getByLabelText("Heart rate measurement");
+  const save = await screen.findByRole("button", { name: "Save" });
+  const finding = screen.getByLabelText("Airway compromise · Present");
+  const measurement = screen.getByLabelText("Heart rate · Record reading");
   expect(save.compareDocumentPosition(finding) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(finding.compareDocumentPosition(measurement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(save.closest(".mts-savebar")).toBeTruthy();
@@ -29,7 +29,7 @@ it("submits an explicit repeat without inventing a changed measurement", async (
   api.saveMtsChecklist.mockResolvedValue({ checklist: saved, revision: "b", assessment_required: true });
   render(<MTSChecklist c={patient} permissions={permissions} />);
   fireEvent.click(await screen.findByLabelText("Repeat Heart rate"));
-  fireEvent.click(screen.getByRole("button", { name: "Save and reassess" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
   const body = api.saveMtsChecklist.mock.calls[0][1];
   expect(body.observations.heartrate.value).toBe(80);
@@ -41,7 +41,7 @@ it("does not request a new assessment for an unchanged saved checklist", async (
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ checklist: body, revision: "same", status: "unchanged", assessment_required: false }));
   render(<MTSChecklist c={patient} permissions={permissions} onSaved={onSaved} />);
   fireEvent.click(await screen.findByLabelText("Confirm selected flowchart for this presentation"));
-  fireEvent.click(screen.getByRole("button", { name: "Save and reassess" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await screen.findByText("No observation changes.");
   expect(onSaved).not.toHaveBeenCalled();
 });
@@ -60,10 +60,10 @@ it("keeps keyboard focus inside a modal and restores it on close", () => {
 
 it("cancels a flowchart change without losing the current findings", async () => {
   render(<MTSChecklist c={patient} permissions={permissions} />);
-  fireEvent.change(await screen.findByLabelText("Airway compromise"), { target: { value: "present" } });
+  fireEvent.click(await screen.findByLabelText("Airway compromise · Present"));
   fireEvent.change(screen.getByLabelText("MTS flowchart"), { target: { value: "major_trauma" } });
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(screen.getByLabelText("MTS flowchart").value).toBe("chest_pain");
-  expect(screen.getByLabelText("Airway compromise").value).toBe("present");
+  expect(screen.getByLabelText("Airway compromise · Present").getAttribute("aria-pressed")).toBe("true");
   expect(screen.queryByRole("dialog")).toBeNull();
 });

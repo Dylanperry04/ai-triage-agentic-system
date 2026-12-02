@@ -237,7 +237,7 @@ def sync_workflow_state(
 
         requested_fields = [
             str(item or "").strip()
-            for item in (state.get("requested_fields") or [])
+            for item in state.get("pending_requested_fields", state.get("requested_fields")) or []
             if str(item or "").strip()
         ]
 

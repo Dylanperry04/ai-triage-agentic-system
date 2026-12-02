@@ -102,7 +102,8 @@ describe("Triage model estimate loading", () => {
     expect(screen.getByText("Patient Escalated")).toBeTruthy();
     expect(screen.queryByText("Patient Closed")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Open Patient Accepted/ }));
-    expect(await screen.findByRole("button", { name: "Record test results or supporting information" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Save", exact: true })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Record test results or supporting information" })).toBeNull();
     expect(api.previewAssessment).not.toHaveBeenCalled();
     expect(api.ensureAssessment).toHaveBeenCalledWith("accepted");
   });
@@ -181,7 +182,7 @@ describe("Triage model estimate loading", () => {
     render(<Harness />);
 
     expect(await screen.findByText("Urgent")).toBeTruthy();
-    const accept = screen.getByText("Accept & log Acuity 3").closest("button");
+    const accept = screen.getByText("Confirm Acuity 3").closest("button");
     expect(accept).toBeTruthy();
     expect(accept.style.padding).toBe("8px 10px");
     expect(screen.queryByText(/Model's most likely class/i)).toBeNull();
