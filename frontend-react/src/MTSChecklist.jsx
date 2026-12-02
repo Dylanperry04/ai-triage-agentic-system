@@ -6,51 +6,43 @@ import { Btn, ErrorNote, Spinner, Modal } from "./atoms.jsx";
 const control = { font: "inherit", border: `1px solid ${T.border}`, borderRadius: 5, padding: 6, maxWidth: "100%" };
 const unknown = () => ({ state: "not_assessed", value: null, note: "" });
 const findingValue = o => o?.state === "assessed" ? (o.value ? "present" : "absent") : o?.state || "not_assessed";
-const vomitingDiscriminators = ["vomiting", "persistent_vomiting", "vomiting_blood"];
+const vomitingDiscriminators = ["vomiting_blood", "persistent_vomiting", "vomiting"];
 const vomitingHistoryId = "history_of_acutely_vomiting_blood";
 const vomitingPatterns = [["none", "No vomiting"], ["regular", "Vomiting"],
   ["persistent", "Persistent vomiting"], ["blood", "Vomiting with blood"]];
+const relatedQuestionIds = new Map([
+  [...vomitingDiscriminators, vomitingHistoryId],
+  ["cardiac_pain", "significant_cardiac_history"],
+  ["severe_pain", "moderate_pain", "pleuritic_pain", "shoulder_tip_pain", "recent_mild_pain"],
+  ["uncontrollable_major_haemorrhage", "uncontrollable_minor_haemorrhage"],
+  ["new_neurological_deficit_less_than_24_hours_old", "new_neurological_deficit_more_than_24_hours_old"],
+  ["altered_conscious_level", "history_of_unconsciousness"],
+  ["gross_deformity", "deformity", "swelling"],
+  ["pv_blood_loss_and_20_weeks_pregnant_or_more", "possibly_pregnant"],
+  ["passing_fresh_or_altered_blood_pr", "black_or_redcurrant_stools"],
+  ["inhalational_injury", "smoke_exposure"],
+  ["acute_onset_after_injury", "chest_injury"],
+].flatMap(ids => ids.map(id => [id, ids])));
 const findingGroups = [
-  { label: "Pain severity", ids: ["severe_pain", "moderate_pain", "recent_mild_pain"], alternatives: [
-    ["Severe", ["severe_pain"]], ["Moderate", ["moderate_pain"]],
-    ["Mild in the last 7 days", ["recent_mild_pain"]], ["None listed", []],
-  ] },
-  { label: "Deformity", ids: ["gross_deformity", "deformity"], alternatives: [
-    ["Marked deformity", ["deformity", "gross_deformity"]], ["Deformity, not marked", ["deformity"]],
-    ["No deformity", []],
+  { label: "Pain severity", ids: ["severe_pain", "moderate_pain"], alternatives: [
+    ["Severe", ["severe_pain"]], ["Moderate", ["moderate_pain"]], ["Absent", []],
   ] },
   { label: "Skin temperature", ids: ["very_hot", "hot", "warm"], alternatives: [
     ["Very hot", ["warm", "hot", "very_hot"]], ["Hot", ["warm", "hot"]],
     ["Warm", ["warm"]], ["None of these", []],
-  ] },
-  { label: "Uncontrolled bleeding", ids: ["uncontrollable_major_haemorrhage", "uncontrollable_minor_haemorrhage"], alternatives: [
-    ["Major", ["uncontrollable_major_haemorrhage"]], ["Minor", ["uncontrollable_minor_haemorrhage"]],
-    ["Both, at different sites", ["uncontrollable_major_haemorrhage", "uncontrollable_minor_haemorrhage"]],
-    ["None", []],
-  ] },
-  { label: "Neurological deficit onset", ids: [
-    "new_neurological_deficit_less_than_24_hours_old", "new_neurological_deficit_more_than_24_hours_old",
-  ], alternatives: [
-    ["Within 24 hours", ["new_neurological_deficit_less_than_24_hours_old"]],
-    ["Older than 24 hours", ["new_neurological_deficit_more_than_24_hours_old"]],
-    ["Both, for different deficits", ["new_neurological_deficit_less_than_24_hours_old", "new_neurological_deficit_more_than_24_hours_old"]],
-    ["No deficit", []],
   ] },
 ];
 const otherFindingOptions = [
   ["not_assessed", "Not assessed"], ["repeat_pending", "Repeat pending"],
   ["unavailable", "Unavailable"],
 ];
+const deformityGrades = [
+  ["gross", "Gross deformity", "present", "not_assessed"],
+  ["deformity", "Deformity", "absent", "present"],
+  ["none", "No deformity", "absent", "absent"],
+  ...otherFindingOptions.map(([value, label]) => [value, label, value, value]),
+];
 const findingOptions = [["present", "Present"], ["absent", "Absent"], ...otherFindingOptions];
-const findingLabels = { ...Object.fromEntries(findingOptions), not_applicable: "Previously marked out of scope" };
-const recordedAnswerLabels = {
-  gross_deformity: "Marked deformity",
-  uncontrollable_major_haemorrhage: "Major bleeding",
-  uncontrollable_minor_haemorrhage: "Minor bleeding",
-  new_neurological_deficit_less_than_24_hours_old: "Within 24 hours",
-  new_neurological_deficit_more_than_24_hours_old: "Older than 24 hours",
-};
-const recordedAnswer = "recorded_answer";
 const choiceLayout = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 5 };
 const questionFrame = { minWidth: 0, padding: "8px 0", margin: 0, border: 0 };
 const legendStyle = { fontSize: 13.5, fontWeight: 700, padding: 0 };
@@ -58,10 +50,10 @@ const priorStatusStyle = { fontSize: 12, marginTop: 4, color: T.slate };
 const AUTO_SAVE_DELAY_MS = 450;
 
 function AnswerChoices({ question, options, current, onChoose, disabled }) {
-  return <div role="group" aria-label={question} style={choiceLayout}>
+  return <div style={choiceLayout}>
     {options.map(([value, label]) => {
       const active = current === value;
-      const completed = active && value !== recordedAnswer && !otherFindingOptions.some(([status]) => status === value);
+      const completed = active && !otherFindingOptions.some(([status]) => status === value);
       return <button key={value} type="button" aria-pressed={active} disabled={disabled}
         aria-label={question + " · " + label}
         style={{ ...control, minHeight: 34, padding: "5px 9px", fontSize: 12, fontWeight: active ? 700 : 500,
@@ -74,43 +66,49 @@ function AnswerChoices({ question, options, current, onChoose, disabled }) {
   </div>;
 }
 
-function RecordedAnswerChoices({ options, current, rules, observations, ...props }) {
-  if (current !== undefined) return <AnswerChoices {...props} options={options} current={current} />;
-  // An old set of answers may be partly assessed or contradictory. Show it as
-  // the current answer without asserting a grade or changing the saved record.
-  const label = rules.map(rule => {
-    const state = findingValue(observations[rule.id]);
-    return `${recordedAnswerLabels[rule.id] || rule.label}: ${findingLabels[state]}`;
-  }).join(" · ");
-  return <AnswerChoices {...props} options={[[recordedAnswer, label], ...options]} current={recordedAnswer} />;
+function checklistDisplayOrder(questions) {
+  const nonImmediate = new Map(questions.filter(rule => rule.priority !== 1).map(rule => [rule.id, rule]));
+  const displayedGroups = new Set();
+  // Keep immediate findings in place and use the first source occurrence to place each topic.
+  return questions.flatMap(rule => {
+    const related = relatedQuestionIds.get(rule.id);
+    if (rule.priority === 1 || !related) return [rule];
+    if (displayedGroups.has(related)) return [];
+    displayedGroups.add(related);
+    return related.map(id => nonImmediate.get(id)).filter(Boolean);
+  });
 }
 
-function clinicalAlternatives(group) {
-  const ids = new Set(group.rules.map(rule => rule.id));
-  return group.alternatives.filter(([, present]) => present.every(id => ids.has(id)))
-    .map(([label, present]) => ({
-      value: present.join(","),
-      label,
-      states: Object.fromEntries(group.rules.map(rule => [rule.id, present.includes(rule.id) ? "present" : "absent"])),
-    }));
+function compactGroup(group, questions, observations) {
+  const rules = questions.filter(rule => group.ids.includes(rule.id));
+  if (rules.length < 2) return null;
+  const ids = new Set(rules.map(rule => rule.id));
+  const choices = group.alternatives.filter(([, present]) => present.every(id => ids.has(id)))
+    .map(([label, present]) => ({ value: present.join(","), label, present }));
+  const current = choices.find(({ present }) => rules.every(({ id }) =>
+    findingValue(observations[id]) === (present.includes(id) ? "present" : "absent")))?.value
+    ?? otherFindingOptions.find(([state]) => rules.every(({ id }) => findingValue(observations[id]) === state))?.[0];
+  // Mixed saved states need their own controls so each answer stays editable.
+  return current === undefined ? null : { label: group.label, rules, choices, current };
 }
 
 function PriorFindingStatus({ observation }) {
   if (observation?.state !== "not_applicable") return null;
-  return <div style={priorStatusStyle}>{findingLabels.not_applicable}{observation.note ? " · " + observation.note : ""}</div>;
+  return <div style={priorStatusStyle}>Previously marked out of scope{observation.note ? " · " + observation.note : ""}</div>;
 }
 
 function recordedVomiting(observations, rules) {
-  const blood = findingValue(observations.vomiting_blood);
-  const persistent = findingValue(observations.persistent_vomiting);
-  const covers = id => rules.some(rule => rule.id === id);
-  if (blood === "present") return "blood";
-  if (!covers("vomiting_blood") || blood === "absent") {
-    if (persistent === "present") return "persistent";
-    if (findingValue(observations.vomiting) === "present" && (!covers("persistent_vomiting") || persistent === "absent")) return "regular";
-  }
   if (!rules.length) return "not_assessed";
-  if (rules.every(({ id }) => findingValue(observations[id]) === "absent")) return "none";
+  const patterns = [
+    ["none", { vomiting: "absent", persistent_vomiting: "absent", vomiting_blood: "absent" }],
+    ["regular", { vomiting: "present", persistent_vomiting: "absent", vomiting_blood: "absent" }],
+    ["persistent", { vomiting: "present", persistent_vomiting: "present", vomiting_blood: "absent" }],
+    ["blood", { vomiting: "present", persistent_vomiting: "not_assessed", vomiting_blood: "present" }],
+  ];
+  const match = patterns.find(([pattern, states]) =>
+    (pattern !== "blood" || rules.some(({ id }) => id === "vomiting_blood"))
+      && rules.every(({ id }) => findingValue(observations[id]) === states[id]));
+  if (match) return match[0];
   return otherFindingOptions.find(([state]) => rules.every(({ id }) => findingValue(observations[id]) === state))?.[0];
 }
 
@@ -258,26 +256,48 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   };
   const changeChart = id => dirty ? setConfirmation({ kind: "chart", id }) : applyChartChange(id);
   const questions = chart?.rules.filter(rule => rule.applicability !== "paediatric" && rule.kind !== "measurement_predicate") || [];
-  const isVomitingQuestion = rule => vomitingDiscriminators.includes(rule.id) || rule.id === vomitingHistoryId;
-  const firstVomitingQuestion = questions.find(isVomitingQuestion);
   const vomitingRules = questions.filter(rule => vomitingDiscriminators.includes(rule.id));
-  const vomitingHistory = questions.find(rule => rule.id === vomitingHistoryId);
+  const firstVomitingQuestion = vomitingRules[0];
   const currentVomiting = form.vomiting_pattern || recordedVomiting(form.observations, vomitingRules);
-  const groups = findingGroups.map(group => ({
-    ...group, rules: questions.filter(rule => group.ids.includes(rule.id)),
-  })).filter(group => group.rules.length > 1);
+  const groupedDeformity = questions.some(({ id }) => id === "gross_deformity")
+    && questions.some(({ id }) => id === "deformity");
+  const groups = findingGroups.map(group => compactGroup(group, questions, form.observations)).filter(Boolean);
   const groupsByRule = new Map(groups.flatMap(group => group.rules.map(rule => [rule.id, group])));
   const modelFields = data.catalog.model_measurement_fields || chart?.measurement_fields;
   const modelMeasurements = (chart?.measurement_fields || []).filter(key => modelFields.includes(key));
   const contextMeasurements = (chart?.measurement_fields || []).filter(key => !modelFields.includes(key));
   const disabled = !canEdit || busy;
-  const renderFinding = (rule, label = rule.label) => {
+  const renderFinding = rule => {
     const observation = form.observations[rule.id] || unknown();
+    const label = {
+      recent_mild_pain: "Pain in the last 7 days",
+      [vomitingHistoryId]: "Previous episode of vomiting blood (last 24 hours)",
+      acute_onset_after_injury: "Symptoms started immediately after an injury in the last 24 hours",
+    }[rule.id] || rule.label;
     return <fieldset key={rule.id} style={questionFrame}>
       <legend style={legendStyle}>{label}</legend>
       <AnswerChoices question={label} options={findingOptions} current={findingValue(observation)} disabled={disabled}
         onChoose={status => setObservation(rule.id, nextFinding(observation, status))} />
       <PriorFindingStatus observation={observation} />
+    </fieldset>;
+  };
+  const renderDeformity = () => {
+    const gross = findingValue(form.observations.gross_deformity);
+    const deformity = findingValue(form.observations.deformity);
+    const current = gross === "present" && deformity === "present" ? "gross"
+      : deformityGrades.find(([, , grossState, deformityState]) => gross === grossState && deformity === deformityState)?.[0];
+    return <fieldset key="deformity-grade" style={questionFrame}>
+      <legend style={legendStyle}>Deformity</legend>
+      <AnswerChoices question="Deformity" options={deformityGrades} current={current} disabled={disabled}
+        onChoose={value => {
+          const [, , grossState, deformityState] = deformityGrades.find(([grade]) => grade === value);
+          editForm(f => ({ ...f, observations: {
+            ...f.observations,
+            gross_deformity: nextFinding(f.observations.gross_deformity, grossState),
+            deformity: nextFinding(f.observations.deformity, deformityState),
+          } }), true);
+        }} />
+      {current === undefined && <div style={priorStatusStyle}>Confirm deformity grade.</div>}
     </fieldset>;
   };
   const renderVomiting = () => {
@@ -297,38 +317,27 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
         return { ...f, vomiting_pattern: firstVomitingQuestion || pattern === "blood" ? pattern : null, observations };
       }, true);
     };
-    const recordedConflict = findingValue(form.observations.vomiting) === "absent"
-      && (findingValue(form.observations.vomiting_blood) === "present"
-        || findingValue(form.observations.persistent_vomiting) === "present");
     return <fieldset key="vomiting" style={questionFrame}>
       <legend style={legendStyle}>Vomiting</legend>
-      <RecordedAnswerChoices question="Vomiting" options={options} current={recordedConflict ? undefined : currentVomiting}
-        rules={vomitingRules} observations={form.observations} disabled={disabled} onChoose={choose} />
+      <AnswerChoices question="Vomiting" options={options} current={currentVomiting} disabled={disabled} onChoose={choose} />
       {currentVomiting === "blood" && !coversBlood && (
         <div role="status" style={{ color: T.red, fontSize: 12, marginTop: 4 }}>
           Vomiting with blood is not covered by this flowchart. Check the flowchart selection or escalate if needed.
         </div>
       )}
-      {vomitingHistory && <div style={{ marginTop: 5, paddingLeft: 12, borderLeft: `1px solid ${T.borderSoft}` }}>
-        {renderFinding(vomitingHistory, "Previous episode of vomiting blood (last 24 hours)")}
-      </div>}
     </fieldset>;
   };
   const renderGroup = group => {
-    const clinical = clinicalAlternatives(group);
-    const getStatus = id => findingValue(form.observations[id]);
-    const current = clinical.find(choice => group.rules.every(rule => getStatus(rule.id) === choice.states[rule.id]))?.value
-      ?? otherFindingOptions.find(([state]) => group.rules.every(rule => getStatus(rule.id) === state))?.[0];
     const choose = value => {
-      const choice = clinical.find(option => option.value === value);
+      const choice = group.choices.find(option => option.value === value);
       editForm(f => ({ ...f, observations: { ...f.observations, ...Object.fromEntries(group.rules.map(rule => [
-        rule.id, nextFinding(f.observations[rule.id], choice?.states[rule.id] || value),
+        rule.id, nextFinding(f.observations[rule.id], choice ? (choice.present.includes(rule.id) ? "present" : "absent") : value),
       ])) } }), true);
     };
     return <fieldset key={group.label} style={questionFrame}>
       <legend style={legendStyle}>{group.label}</legend>
-      <RecordedAnswerChoices question={group.label} options={[...clinical.map(({ value, label }) => [value, label]), ...otherFindingOptions]}
-        current={current} rules={group.rules} observations={form.observations} disabled={disabled} onChoose={choose} />
+      <AnswerChoices question={group.label} options={[...group.choices.map(({ value, label }) => [value, label]), ...otherFindingOptions]}
+        current={group.current} disabled={disabled} onChoose={choose} />
     </fieldset>;
   };
   const renderMeasurement = key => {
@@ -422,8 +431,12 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
       <h4 style={{ margin: "10px 0 4px" }}>Clinical findings</h4>
       <div style={{ display: "grid", gap: 5 }}>
         {!firstVomitingQuestion && currentVomiting === "blood" && renderVomiting()}
-        {questions.map(rule => {
-          if (isVomitingQuestion(rule)) return rule === firstVomitingQuestion ? renderVomiting() : null;
+        {checklistDisplayOrder(questions).map(rule => {
+          if (groupedDeformity && rule.id === "gross_deformity") return renderDeformity();
+          if (groupedDeformity && rule.id === "deformity") return null;
+          if (currentVomiting !== undefined && vomitingDiscriminators.includes(rule.id)) {
+            return rule === firstVomitingQuestion ? renderVomiting() : null;
+          }
           const group = groupsByRule.get(rule.id);
           if (!group) return renderFinding(rule);
           return group.rules[0].id === rule.id ? renderGroup(group) : null;

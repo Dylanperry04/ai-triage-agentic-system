@@ -179,6 +179,7 @@ function groupedChecklist() {
     { id: "severe_pain", label: "Severe pain", priority: 2 },
     { id: "vomiting_blood", label: "Vomiting blood", priority: 2, assessment_help: "Blood in vomit", definition_source_page: 185 },
     { id: "persistent_vomiting", label: "Persistent vomiting", priority: 3 },
+    { id: "significant_cardiac_history", label: "Significant cardiac history", priority: 3 },
     { id: "moderate_pain", label: "Moderate pain", priority: 3 },
     { id: "pleuritic_pain", label: "Pleuritic pain", priority: 3 },
     { id: "history_of_acutely_vomiting_blood", label: "History of acutely vomiting blood", priority: 3 },
@@ -194,43 +195,59 @@ function groupedChecklist() {
   return response;
 }
 
-it("keeps high-priority findings first and records grouped answers without changing independent observations", async () => {
+it("places related cardiac, pain and vomiting questions together while keeping answers independent", async () => {
   const response = groupedChecklist();
   api.mtsChecklist.mockResolvedValue(response);
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
   const immediate = await screen.findByLabelText("Airway compromise · Present");
   const pain = screen.getByText("Pain severity", { selector: "legend" }).closest("fieldset");
+  const recentPain = screen.getByRole("button", { name: "Pain in the last 7 days · Not assessed", pressed: true });
   const vomiting = screen.getByRole("button", { name: "Vomiting · Vomiting with blood" }).closest("fieldset");
-  const vomitingGroup = within(vomiting).getByRole("group", { name: "Vomiting", exact: true });
+  const vomitingGroup = within(vomiting);
   expect(pain.closest("details")).toBeNull();
-  expect(immediate.compareDocumentPosition(pain) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const firstQuestion = immediate.closest("fieldset");
+  expect(firstQuestion.previousElementSibling).toBeNull();
+  const cardiacPain = screen.getByRole("group", { name: "Cardiac pain", exact: true });
+  expect(cardiacPain.nextElementSibling).toBe(screen.getByRole("group", { name: "Significant cardiac history" }));
+  const pleuriticPain = screen.getByRole("group", { name: "Pleuritic pain" });
+  expect(pain.nextElementSibling).toBe(pleuriticPain);
+  expect(pleuriticPain.nextElementSibling).toBe(recentPain.closest("fieldset"));
+  const vomitingHistory = screen.getByRole("group", { name: "Previous episode of vomiting blood (last 24 hours)" });
+  expect(vomiting.nextElementSibling).toBe(vomitingHistory);
+  expect(within(pain).getAllByRole("button").map(button => button.textContent)).toEqual([
+    "Severe", "Moderate", "Absent", "Not assessed", "Repeat pending", "Unavailable",
+  ]);
   expect(screen.getAllByRole("combobox")).toEqual([screen.getByLabelText("MTS flowchart")]);
   expect(screen.queryByText(/Immediate findings|Very urgent findings|Standard findings/)).toBeNull();
-  expect(within(vomitingGroup).getAllByRole("button").map(button => button.textContent)).toEqual([
+  expect(vomitingGroup.getAllByRole("button").map(button => button.textContent)).toEqual([
     "No vomiting", "Vomiting, no blood", "Persistent vomiting, no blood", "Vomiting with blood", "Not assessed", "Repeat pending", "Unavailable",
   ]);
-  fireEvent.click(within(vomitingGroup).getByRole("button", { name: "Vomiting · Persistent vomiting, no blood" }));
-  fireEvent.click(within(vomitingGroup).getByRole("button", { name: "Vomiting · Vomiting with blood" }));
-  expect(within(vomitingGroup).getAllByRole("button", { pressed: true }).map(button => button.textContent)).toEqual(["Vomiting with blood"]);
+  fireEvent.click(vomitingGroup.getByRole("button", { name: "Vomiting · Persistent vomiting, no blood" }));
+  fireEvent.click(vomitingGroup.getByRole("button", { name: "Vomiting · Vomiting with blood" }));
+  expect(vomitingGroup.getAllByRole("button", { pressed: true }).map(button => button.textContent)).toEqual(["Vomiting with blood"]);
   fireEvent.click(within(pain).getByRole("button", { name: "Pain severity · Severe" }));
   fireEvent.click(within(pain).getByRole("button", { name: "Pain severity · Moderate" }));
   expect(within(pain).getByRole("button", { name: "Pain severity · Severe" }).getAttribute("aria-pressed")).toBe("false");
   expect(within(pain).getByRole("button", { name: "Pain severity · Moderate" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Pain in the last 7 days · Present" }));
+  fireEvent.click(within(pain).getByRole("button", { name: "Pain severity · Absent" }));
+  expect(within(pain).getAllByRole("button", { pressed: true }).map(button => button.textContent)).toEqual(["Absent"]);
   fireEvent.click(screen.getByRole("button", { name: "Pleuritic pain · Present" }));
   fireEvent.click(screen.getByRole("button", { name: "Receiving supplemental oxygen · No" }));
-  fireEvent.click(within(vomiting).getByRole("button", { name: "Previous episode of vomiting blood (last 24 hours) · Present" }));
+  fireEvent.click(screen.getByRole("button", { name: "Previous episode of vomiting blood (last 24 hours) · Present" }));
   expect(within(vomiting).queryByText("Individual findings")).toBeNull();
   expect(screen.queryByText(/blood in vomit|definitions?|source p\.|source and implementation scope/i)).toBeNull();
   fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
   const [, body] = api.saveMtsChecklist.mock.calls[0];
-  for (const id of ["history_of_acutely_vomiting_blood", "moderate_pain", "pleuritic_pain"]) {
+  for (const id of ["history_of_acutely_vomiting_blood", "pleuritic_pain", "recent_mild_pain"]) {
     expect(body.observations[id]).toMatchObject({ state: "assessed", value: true });
   }
   expect(body.observations.severe_pain).toMatchObject({ state: "assessed", value: false });
-  expect(body.observations.recent_mild_pain).toMatchObject({ state: "assessed", value: false });
+  expect(body.observations.moderate_pain).toMatchObject({ state: "assessed", value: false });
+  expect(body.observations.significant_cardiac_history).toBeUndefined();
   for (const id of ["vomiting", "persistent_vomiting", "vomiting_blood"]) expect(body.observations[id]).toBeUndefined();
   expect(body.vomiting_pattern).toBe("blood");
   expect(body.observations.on_supplemental_oxygen).toMatchObject({ state: "assessed", value: false });
@@ -253,7 +270,7 @@ it("keeps repeat-pending status distinct from a positive vomiting response", asy
   expect(observations.history_of_acutely_vomiting_blood).toBeUndefined();
 });
 
-it("keeps legacy conflicting answers unchanged until a clinician records a replacement", async () => {
+it("edits mixed legacy answers individually and preserves the other findings", async () => {
   const response = groupedChecklist();
   const old = { state: "assessed", value: true };
   const observations = { severe_pain: old, moderate_pain: old, recent_mild_pain: { state: "assessed", value: false },
@@ -262,39 +279,46 @@ it("keeps legacy conflicting answers unchanged until a clinician records a repla
   api.mtsChecklist.mockResolvedValue(response);
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
-  expect(await screen.findByRole("button", { name: /Pain severity · Severe pain: Present · Moderate pain: Present/, pressed: true })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Vomiting · Vomiting blood: Unavailable · Persistent vomiting: Present/, pressed: true })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "Severe pain · Present", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Moderate pain · Present", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Pain in the last 7 days · Absent", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Vomiting blood · Unavailable", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Persistent vomiting · Present", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Vomiting · Not assessed", pressed: true })).toBeTruthy();
+  const firstVomiting = screen.getByRole("group", { name: "Vomiting blood", exact: true });
+  const persistentVomiting = screen.getByRole("group", { name: "Persistent vomiting", exact: true });
+  const vomiting = screen.getByRole("group", { name: "Vomiting", exact: true });
+  expect(firstVomiting.nextElementSibling).toBe(persistentVomiting);
+  expect(persistentVomiting.nextElementSibling).toBe(vomiting);
+  expect(vomiting.nextElementSibling).toBe(screen.getByRole("group", { name: "Previous episode of vomiting blood (last 24 hours)" }));
   expect(screen.queryByText(/Review recorded (vomiting )?answers/)).toBeNull();
-  expect(screen.getByRole("button", { name: "Vomiting · Persistent vomiting, no blood" }).getAttribute("aria-pressed")).toBe("false");
-  expect(screen.getByRole("button", { name: "Pain severity · Severe" }).getAttribute("aria-pressed")).toBe("false");
+  expect(screen.queryByRole("button", { name: "Vomiting · Persistent vomiting, no blood" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Pain severity · Severe" })).toBeNull();
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
   expect(api.saveMtsChecklist.mock.calls[0][1].observations).toEqual(observations);
-  fireEvent.click(screen.getByRole("button", { name: "Pain severity · Unavailable" }));
+  fireEvent.click(screen.getByRole("button", { name: "Severe pain · Unavailable" }));
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledTimes(2));
   const next = api.saveMtsChecklist.mock.calls[1][1].observations;
-  for (const id of ["severe_pain", "moderate_pain", "recent_mild_pain"]) {
-    expect(next[id]).toMatchObject({ state: "unavailable", value: null });
-  }
-  expect(next.persistent_vomiting).toEqual(observations.persistent_vomiting);
+  expect(next).toEqual({ ...observations, severe_pain: { state: "unavailable", value: null, note: "" } });
 });
 
-it("shows saved partial answers as buttons under their clinical questions", async () => {
+it("places each bleeding and deficit pair together after the immediate findings", async () => {
   const response = checklistResponse("a");
   const chart = response.catalog.flowcharts.chest_pain;
   const rules = [
-    ["gross_deformity", "Gross deformity"], ["deformity", "Deformity"],
-    ["uncontrollable_major_haemorrhage", "Uncontrollable major haemorrhage"],
-    ["uncontrollable_minor_haemorrhage", "Uncontrollable minor haemorrhage"],
-    ["new_neurological_deficit_less_than_24_hours_old", "New neurological deficit less than 24 hours old"],
-    ["new_neurological_deficit_more_than_24_hours_old", "New neurological deficit more than 24 hours old"],
-  ].map(([id, label]) => ({ id, label }));
+    ["exsanguinating_haemorrhage", "Exsanguinating haemorrhage", 1],
+    ["shock", "Shock", 1],
+    ["uncontrollable_major_haemorrhage", "Uncontrollable major haemorrhage", 2],
+    ["new_neurological_deficit_less_than_24_hours_old", "New neurological deficit less than 24 hours old", 2],
+    ["uncontrollable_minor_haemorrhage", "Uncontrollable minor haemorrhage", 3],
+    ["new_neurological_deficit_more_than_24_hours_old", "New neurological deficit more than 24 hours old", 3],
+  ].map(([id, label, priority]) => ({ id, label, priority }));
   response.catalog = { ...response.catalog, flowcharts: { chest_pain: {
-    ...chart, rules: [...chart.rules, ...rules],
+    ...chart, rules: [chart.rules[0], ...rules],
   } } };
   const observations = {
-    deformity: { state: "assessed", value: true },
     uncontrollable_minor_haemorrhage: { state: "assessed", value: false },
     new_neurological_deficit_more_than_24_hours_old: { state: "assessed", value: false },
   };
@@ -303,59 +327,87 @@ it("shows saved partial answers as buttons under their clinical questions", asyn
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ status: "saved", revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
 
-  const recorded = await screen.findByRole("button", {
-    name: "Deformity · Marked deformity: Not assessed · Deformity: Present", pressed: true,
-  });
-  const deformity = recorded.closest('[role="group"]');
-  expect(within(deformity).getByRole("button", { name: "Deformity · Deformity, not marked", pressed: false })).toBeTruthy();
-  expect(screen.getByRole("button", {
-    name: "Uncontrolled bleeding · Major bleeding: Not assessed · Minor bleeding: Absent", pressed: true,
-  })).toBeTruthy();
-  expect(screen.getByRole("button", {
-    name: "Neurological deficit onset · Within 24 hours: Not assessed · Older than 24 hours: Absent", pressed: true,
-  })).toBeTruthy();
+  await screen.findByRole("button", { name: "Uncontrollable major haemorrhage · Not assessed", pressed: true });
+  const first = screen.getByRole("group", { name: "Airway compromise" });
+  expect([...first.parentElement.children].map(element => element.querySelector("legend").textContent)).toEqual([
+    "Airway compromise", "Exsanguinating haemorrhage", "Shock",
+    "Uncontrollable major haemorrhage", "Uncontrollable minor haemorrhage",
+    "New neurological deficit less than 24 hours old", "New neurological deficit more than 24 hours old",
+  ]);
+  expect(screen.getByRole("button", { name: "Uncontrollable major haemorrhage · Not assessed", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Uncontrollable minor haemorrhage · Absent", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "New neurological deficit less than 24 hours old · Not assessed", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "New neurological deficit more than 24 hours old · Absent", pressed: true })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Deformity, not marked|Uncontrolled bleeding · Both|Neurological deficit onset · Both/ })).toBeNull();
   expect(screen.queryByText("Review recorded answers")).toBeNull();
-  fireEvent.click(recorded);
+  fireEvent.click(screen.getByRole("button", { name: "Uncontrollable minor haemorrhage · Absent", pressed: true }));
   expect(api.saveMtsChecklist).not.toHaveBeenCalled();
 
-  fireEvent.click(within(deformity).getByRole("button", { name: "Deformity · Marked deformity" }));
+  fireEvent.click(screen.getByRole("button", { name: "New neurological deficit less than 24 hours old · Present" }));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
-  expect(api.saveMtsChecklist.mock.calls[0][1].observations).toMatchObject({
-    ...observations, gross_deformity: { state: "assessed", value: true },
+  expect(api.saveMtsChecklist.mock.calls[0][1].observations).toEqual({
+    ...observations, new_neurological_deficit_less_than_24_hours_old: { state: "assessed", value: true, note: "" },
   });
-  expect(api.saveMtsChecklist.mock.calls[0][1].observations.uncontrollable_major_haemorrhage).toBeUndefined();
-  expect(api.saveMtsChecklist.mock.calls[0][1].observations.new_neurological_deficit_less_than_24_hours_old).toBeUndefined();
 });
 
-it("groups heat, deformity, uncontrolled bleeding and deficit timing without duplicate answer controls", async () => {
+it("uses a single deformity grade and keeps the lower discriminator unset for gross deformity", async () => {
+  const response = checklistResponse("a");
+  const chart = response.catalog.flowcharts.chest_pain;
+  response.catalog = { ...response.catalog, flowcharts: { chest_pain: {
+    ...chart, rules: [...chart.rules, { id: "gross_deformity", label: "Gross deformity" },
+      { id: "bleeding_disorder", label: "Bleeding disorder" },
+      { id: "deformity", label: "Deformity" }, { id: "swelling", label: "Swelling" }],
+  } } };
+  const present = { state: "assessed", value: true };
+  response.checklist = { flowchart_id: "chest_pain", flowchart_confirmed: true,
+    observations: { gross_deformity: present, deformity: present }, notes: "" };
+  api.mtsChecklist.mockResolvedValue(response);
+  api.saveMtsChecklist.mockImplementation(async (_, body) => ({ status: "saved", revision: "saved", checklist: body }));
+  render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
+  const group = await screen.findByRole("group", { name: "Deformity", exact: true });
+  expect(group.nextElementSibling).toBe(screen.getByRole("group", { name: "Swelling" }));
+  expect(within(group).getAllByRole("button").map(button => button.textContent)).toEqual([
+    "Gross deformity", "Deformity", "No deformity", "Not assessed", "Repeat pending", "Unavailable",
+  ]);
+  expect(within(group).getAllByRole("button", { pressed: true }).map(button => button.textContent)).toEqual(["Gross deformity"]);
+  expect(api.saveMtsChecklist).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Deformity · Deformity" }));
+  fireEvent.click(screen.getByText("Save"));
+  await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledTimes(1));
+  expect(api.saveMtsChecklist.mock.calls[0][1].observations).toMatchObject({
+    gross_deformity: { state: "assessed", value: false }, deformity: present,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Deformity · Gross deformity" }));
+  fireEvent.click(screen.getByText("Save"));
+  await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledTimes(2));
+  expect(api.saveMtsChecklist.mock.calls[1][1].observations).toMatchObject({
+    gross_deformity: present, deformity: { state: "not_assessed", value: null },
+  });
+  expect(within(group).getAllByRole("button", { pressed: true }).map(button => button.textContent)).toEqual(["Gross deformity"]);
+});
+
+it("groups compatible skin warmth without changing the temperature reading", async () => {
   const response = checklistResponse("a");
   const chart = response.catalog.flowcharts.chest_pain;
   const additional = [
     ["very_hot", "Very hot"], ["hot", "Hot"], ["warm", "Warm"],
-    ["gross_deformity", "Gross deformity"], ["deformity", "Deformity"],
     ["exsanguinating_haemorrhage", "Exsanguinating haemorrhage"],
-    ["uncontrollable_major_haemorrhage", "Uncontrollable major haemorrhage"],
-    ["uncontrollable_minor_haemorrhage", "Uncontrollable minor haemorrhage"],
-    ["new_neurological_deficit_less_than_24_hours_old", "New neurological deficit less than 24 hours old"],
-    ["new_neurological_deficit_more_than_24_hours_old", "New neurological deficit more than 24 hours old"],
   ].map(([id, label]) => ({ id, label }));
   response.catalog = { ...response.catalog, flowcharts: { chest_pain: {
     ...chart, rules: [...chart.rules, ...additional],
   } } };
   const previous = { state: "not_applicable", value: null, note: "Earlier chart entry" };
+  const temperature = { state: "assessed", value: 41, note: "" };
   response.checklist = { flowchart_id: "chest_pain", flowchart_confirmed: true,
-    observations: { cardiac_pain: previous }, notes: "" };
+    observations: { cardiac_pain: previous, temperature }, notes: "" };
   api.mtsChecklist.mockResolvedValue(response);
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
   fireEvent.click(await screen.findByRole("button", { name: "Skin temperature · Hot" }));
   fireEvent.click(screen.getByRole("button", { name: "Skin temperature · Very hot" }));
-  fireEvent.click(screen.getByRole("button", { name: "Deformity · Marked deformity" }));
-  fireEvent.click(screen.getByRole("button", { name: "Uncontrolled bleeding · Both, at different sites" }));
-  fireEvent.click(screen.getByRole("button", { name: "Neurological deficit onset · Both, for different deficits" }));
   expect(screen.getByRole("button", { name: "Skin temperature · Hot" }).getAttribute("aria-pressed")).toBe("false");
   expect(screen.getByRole("button", { name: "Exsanguinating haemorrhage · Not assessed" }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.queryByRole("button", { name: /not applicable|individual finding|gross deformity · present|very hot · present/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /not applicable|individual finding|very hot · present/i })).toBeNull();
   expect(screen.getByText("Previously marked out of scope · Earlier chart entry")).toBeTruthy();
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());
@@ -365,6 +417,7 @@ it("groups heat, deformity, uncontrolled bleeding and deficit timing without dup
   }
   expect(observations.exsanguinating_haemorrhage).toBeUndefined();
   expect(observations.cardiac_pain).toEqual(previous);
+  expect(observations.temperature).toEqual(temperature);
 });
 
 it("preserves legacy blood and persistence on save and retains blood when changing to a chart without a vomiting rule", async () => {
@@ -377,7 +430,10 @@ it("preserves legacy blood and persistence on save and retains blood when changi
   api.mtsChecklist.mockResolvedValue(response);
   api.saveMtsChecklist.mockImplementation(async (_, body) => ({ revision: "saved", checklist: body }));
   render(<MTSChecklist c={patient} permissions={["can_record_mts_checklist"]} />);
-  expect((await screen.findByRole("button", { name: "Vomiting · Vomiting with blood" })).getAttribute("aria-pressed")).toBe("true");
+  expect(await screen.findByRole("button", { name: "Vomiting blood · Present", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Persistent vomiting · Present", pressed: true })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Vomiting · Present", pressed: true })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Vomiting · Vomiting with blood" })).toBeNull();
   expect(screen.queryByText(/not covered by this flowchart/)).toBeNull();
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(api.saveMtsChecklist).toHaveBeenCalledOnce());

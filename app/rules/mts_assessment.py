@@ -19,7 +19,8 @@ MEASURED_DISCRIMINATOR_FIELDS = {
     "warm": ("temperature",),
 }
 
-PAIN_SEVERITY_FINDINGS = {"severe_pain", "moderate_pain", "recent_mild_pain"}
+# The published "Recent mild pain" finding describes timing independently of current severity.
+PAIN_SEVERITY_FINDINGS = {"severe_pain", "moderate_pain"}
 NESTED_FINDINGS = {
     "vomiting": {"persistent_vomiting", "vomiting_blood"},
     "deformity": {"gross_deformity"},

@@ -236,22 +236,36 @@ def test_saved_conflicting_pain_levels_keep_evidence_and_urgency_until_resolved(
     assert not result["assessment_complete"]
     assert result["priority"] is None
     assert result["candidate_priority"] == 2
-    assert result["conflicting_observations"] == ["severe_pain", "moderate_pain", "recent_mild_pain"]
+    assert result["conflicting_observations"] == ["severe_pain", "moderate_pain"]
     assert set(result["matched_discriminators"]) == {
         "severe_pain", "moderate_pain", "recent_mild_pain", "pleuritic_pain",
     }
     assert {row["id"] for row in result["executed_rules"] if row["related_findings_conflict"]} == {
-        "severe_pain", "moderate_pain", "recent_mild_pain",
+        "severe_pain", "moderate_pain",
     }
     status = describe_mts_checklist(result)
     assert status["state"] == "pending_input"
     assert {row["state"] for row in status["pending_discriminators"]} == {"needs_clarification"}
 
     observations["moderate_pain"]["value"] = False
-    observations["recent_mild_pain"]["value"] = False
     resolved = evaluate_mts_checklist(MTSChecklist(**form(observations=observations)), "Chest pain")
     assert resolved["assessment_complete"] and resolved["priority"] == 2
-    assert resolved["matched_discriminators"] == ["severe_pain", "pleuritic_pain"]
+    assert resolved["matched_discriminators"] == ["severe_pain", "pleuritic_pain", "recent_mild_pain"]
+
+
+@pytest.mark.parametrize(("gross", "ordinary", "priority", "determining"), [
+    ({"state": "assessed", "value": True}, {"state": "not_assessed"}, 3, "gross_deformity"),
+    ({"state": "assessed", "value": False}, {"state": "assessed", "value": True}, 4, "deformity"),
+    ({"state": "assessed", "value": False}, {"state": "assessed", "value": False}, 5, None),
+])
+def test_exclusive_deformity_grades_use_source_priority(gross, ordinary, priority, determining):
+    observations = absent("limb_problems")
+    observations.update(gross_deformity=gross, deformity=ordinary)
+    result = evaluate_mts_checklist(MTSChecklist(**form("limb_problems", observations=observations)), "Limb pain")
+    assert result["assessment_complete"]
+    assert result["priority"] == priority
+    assert result["determining_discriminator"] == determining
+    assert result["matched_discriminators"] == ([determining] if determining else [])
 
 
 @pytest.mark.parametrize("ordinary", [
