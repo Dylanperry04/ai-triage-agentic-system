@@ -676,9 +676,15 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
     openedAssessmentCase.current = sel.case_uid;
     const observedAt = sel.workflow_state?.latest_triage_updates_at || "";
     const previousObservedAt = observedRevisions.current[sel.case_uid];
-    observedRevisions.current[sel.case_uid] = observedAt;
+    const observedMs = Date.parse(observedAt);
+    const previousObservedMs = Date.parse(previousObservedAt || "");
+    // The checklist response can acknowledge a save before the worklist refresh arrives.
+    const staleQueueObservations = Number.isFinite(previousObservedMs)
+      && (!Number.isFinite(observedMs) || observedMs < previousObservedMs);
+    if (staleQueueObservations && !openingCase) return;
+    if (!staleQueueObservations) observedRevisions.current[sel.case_uid] = observedAt;
     const assessmentAt = Date.parse(assessments[sel.case_uid]?.assessment_timestamp_utc || "");
-    const changedObservations = previousObservedAt !== undefined && previousObservedAt !== observedAt;
+    const changedObservations = !staleQueueObservations && previousObservedAt !== undefined && previousObservedAt !== observedAt;
     const currentAssessmentIsNewer = Number.isFinite(assessmentAt) && assessmentAt >= Date.parse(observedAt);
     if (changedObservations && !currentAssessmentIsNewer) {
       // A different staff member may update observations while this screen is
@@ -784,7 +790,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
         <CaseDetail c={detail?.case_uid === sel?.case_uid ? detail : null} observationBusy={checklistState.dirty || checklistState.busy} pauseChecklistAutoSave={Boolean(modal || pendingNavigation || decisionPending)}
           permissions={permissions} assessment={a} checklistActions={checklistActions} onChecklistStateChange={setChecklistState} onGeneralObservations={canUpdateVitals ? () => setModal("reassess") : undefined} onChecklistSaved={(uid, result, reassess) => {
             if (selectedUidRef.current !== uid) return;
-            observedRevisions.current[uid] = result.checklist.expected_observations_at;
+            observedRevisions.current[uid] = result.checklist.expected_observations_at || "";
             setAssessments(m => ({ ...m, [uid]: null }));
             loadDetail(uid); refresh?.();
             if (canRunAssessment && reassess) requestAssessment(uid, true);

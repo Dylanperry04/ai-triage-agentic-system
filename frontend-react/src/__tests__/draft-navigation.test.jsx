@@ -55,16 +55,26 @@ async function openDraft({ confirmed = true } = {}) {
 const navigationDialog = () => screen.getByRole("dialog", { name: "Discard unsaved checklist changes?" });
 
 it("automatically replaces the logged assessment after a checklist answer", async () => {
+  const savedAt = "2026-03-20T14:10:00Z";
+  api.saveMtsChecklist.mockImplementationOnce(async (_uid, body) => ({
+    status: "saved", revision: "revision-2", checklist: { ...body, expected_observations_at: savedAt },
+  }));
   api.ensureAssessment.mockResolvedValueOnce({
     case_uid: "a", workflow_run_id: "run-before", final_category: "3", ml_prediction_available: true,
   }).mockResolvedValueOnce({
     case_uid: "a", workflow_run_id: "run-after", final_category: "1", ml_prediction_available: true,
+    assessment_timestamp_utc: savedAt,
   });
-  await openDraft();
-  await waitFor(() => expect(api.ensureAssessment.mock.calls).toEqual([["a"], ["a"]]));
-  expect(api.saveMtsChecklist).toHaveBeenCalledOnce();
-  expect(api.saveMtsChecklist.mock.invocationCallOrder[0]).toBeLessThan(api.ensureAssessment.mock.invocationCallOrder[1]);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
+  expect(await screen.findByText("Urgent", { exact: true })).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
+  fireEvent.click(screen.getByLabelText("Airway compromise · Present"));
+
   expect(await screen.findByText("Immediate", { exact: true })).toBeTruthy();
+  expect(api.saveMtsChecklist).toHaveBeenCalledOnce();
+  expect(api.ensureAssessment.mock.calls).toEqual([["a"], ["a"]]);
+  expect(api.saveMtsChecklist.mock.invocationCallOrder[0]).toBeLessThan(api.ensureAssessment.mock.invocationCallOrder[1]);
 });
 
 it("locks an expired workspace and removes unsaved case data from the screen", async () => {
