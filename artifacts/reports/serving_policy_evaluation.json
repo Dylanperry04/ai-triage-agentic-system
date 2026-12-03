@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-02T22:21:54.004819+00:00",
+  "generated_at_utc": "2026-12-03T02:57:15.393590+00:00",
   "scope": "Post-hoc replay of previously accessed synthetic TEST rows; estimated labels; not independent clinical validation",
   "model_sha256": "7dddf3cc673f5598d73d7e6d56546cad49639edcae77b44b17b677f0b0d1395b",
   "dataset_sha256": "f3a6b4b8c7ee081fc02c924978ee1c5ecb5d7ebffbd32a2058d10cbd1bf1cd5c",
@@ -19,7 +19,7 @@
     "mts_execution_sha256": "283746bb4976a0d948d4a7473999457cc8bec1f13eb359b4dca60135cf21792a",
     "hybrid_sha256": "85f8d3f81386ea8420b2d6b9d3adbf33eb2e9699dff6abe07eb4c0d69e490f75",
     "system_policy_sha256": "67513a3b780a8b8bfdfab23dd0f9176f05bb18428c3924a40887f9562cb061f5",
-    "application_revision": "4d1890263753e644d683ae896fd56a7cf1c8f026882f80d3c4ba932f9b5928da"
+    "application_revision": "8c019326fa42d5e7b5fa169c6d0bbbb651364f92a784233ba639a2a79779f119"
   },
   "evaluated_rows": 116576,
   "fitted_serving_domain_verified": true,

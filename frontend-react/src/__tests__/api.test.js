@@ -113,6 +113,30 @@ describe("multi-agent case-acuity explanation endpoint", () => {
     expect(calls.at(-1).url).toBe("/cases/case-7/multiagent-explanations");
     expect(lastBody()).toEqual({});
   });
+
+  it("accepts a saved explanation after the ordinary request deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      global.fetch.mockImplementation((_url, { signal }) => new Promise((resolve, reject) => {
+        const reply = setTimeout(() => resolve({
+          ok: true, status: 200, headers: { get: () => "application/json" },
+          json: async () => ({ status: "PASS", workflow_run_id: "run-7" }),
+        }), 55_000);
+        signal.addEventListener("abort", () => {
+          clearTimeout(reply);
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      }));
+
+      const saved = expect(api.multiagentExplainCase("case-7", undefined, "run-7"))
+        .resolves.toMatchObject({ status: "PASS", workflow_run_id: "run-7" });
+      const ordinary = expect(api.getCase("case-7")).rejects.toMatchObject({ status: 408 });
+      await vi.advanceTimersByTimeAsync(55_000);
+      await Promise.all([saved, ordinary]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("read-only preview assessment", () => {

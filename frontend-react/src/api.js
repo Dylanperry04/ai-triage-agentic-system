@@ -6,6 +6,7 @@
 let demoRole = null;
 let demoUser = null;
 const pendingReviewActions = new Map();
+const SAVED_EXPLANATION_TIMEOUT_MS = 90_000;
 /* HTTP header values must be ASCII: fold diacritics (Sinéad -> Sinead) for the
    header/audit identity; the UI keeps the accented display name. */
 export const asciiFold = (s) => s ? s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7E]/g, "").trim() : null;
@@ -26,13 +27,13 @@ function requireCurrentSession(response) {
   throw new ApiError(401, "Session expired. Sign in again to continue.");
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, timeoutMs = 45_000) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (demoRole) headers["X-Demo-Role"] = demoRole;
   if (demoUser) headers["X-Demo-User"] = demoUser;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timeout = controller ? setTimeout(() => controller.abort(), 45000) : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   let resp;
   try {
     resp = await fetch(path, {
@@ -110,7 +111,7 @@ export function saveDownload({ blob, filename }) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const get = (p) => request("GET", p);
-const post = (p, b) => request("POST", p, b);
+const post = (p, b, timeoutMs) => request("POST", p, b, timeoutMs);
 const qs = (params) => {
   const u = new URLSearchParams();
   Object.entries(params || {}).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") u.set(k, v); });
@@ -201,7 +202,11 @@ export const api = {
      summary is exposed. Returns { status, final_explanation, safety_failures }.
      status may be PASS, NOT_CONFIGURED
      (no Azure OpenAI), SAFETY_FAIL, or ERROR. */
-  multiagentExplainCase: (uid, question, workflowRunId) => post(`/cases/${encodeURIComponent(uid)}/multiagent-explanations`, { ...(question ? { question } : {}), ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) }),
+  multiagentExplainCase: (uid, question, workflowRunId) => post(
+    `/cases/${encodeURIComponent(uid)}/multiagent-explanations`,
+    { ...(question ? { question } : {}), ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) },
+    workflowRunId && !question?.trim() ? SAVED_EXPLANATION_TIMEOUT_MS : undefined,
+  ),
   submitReview,
   sweepOverdueVitals: () => post("/workflow/overdue-vitals/sweep?limit=50000"),
   acknowledgeOverdue: (uid) => post(`/cases/${encodeURIComponent(uid)}/vitals/acknowledge-overdue`),
