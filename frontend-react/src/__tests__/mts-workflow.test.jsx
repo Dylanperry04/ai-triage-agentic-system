@@ -170,7 +170,10 @@ it("keeps source values distinct from assessed measurements and never prechecks 
   expect((await screen.findByText("Vitals and pain score")).closest("details").open).toBe(true);
   expect(screen.queryByLabelText("Heart rate measurement")).toBeNull();
   expect(screen.getByLabelText("Heart rate · Use recorded reading").getAttribute("aria-pressed")).toBe("true");
-  expect(screen.getByText("Recorded: 37 °C")).toBeTruthy();
+  const temperature = within(screen.getByRole("group", { name: "Temperature reading" }));
+  expect(temperature.getByText("37")).toBeTruthy();
+  expect(temperature.getByText("°C")).toBeTruthy();
+  expect(temperature.getByText("Source recorded reading")).toBeTruthy();
   expect(screen.getByLabelText("Airway compromise · Not assessed").getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByLabelText("Confirm selected flowchart for this presentation"));
   fireEvent.click(screen.getByLabelText("Heart rate · Record reading"));

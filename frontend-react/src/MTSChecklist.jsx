@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useImperativeHandle, useState, useRef } from "react";
 import { api } from "./api.js";
-import { T, vitalState } from "./theme.js";
+import { T } from "./theme.js";
 import { Btn, ErrorNote, Spinner, Modal } from "./atoms.jsx";
+import VitalReading, { formatReading, readingSafety } from "./VitalReading.jsx";
 
 const control = { font: "inherit", border: `1px solid ${T.border}`, borderRadius: 5, padding: 6, maxWidth: "100%" };
 const unknown = () => ({ state: "not_assessed", value: null, note: "" });
@@ -315,6 +316,20 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
   const modelMeasurements = (chart?.measurement_fields || []).filter(key => modelFields.includes(key));
   const contextMeasurements = (chart?.measurement_fields || []).filter(key => !modelFields.includes(key));
   const disabled = !canEdit;
+  const evidence = !dirty && (!assessment?.case_uid || assessment.case_uid === uid)
+    ? assessment?.discriminator_evidence : null;
+  const readingCard = (key, observation = unknown(), showLabel = true) => {
+    const definition = data.catalog.measurements[key];
+    const hasReading = ["assessed", "recorded", "source_recorded"].includes(observation.state)
+      && Number.isFinite(observation.value);
+    let safety = hasReading ? readingSafety(key, observation.value, definition.unit, evidence)
+      : { tone: "neutral", label: otherFindingOptions.find(([state]) => state === observation.state)?.[1] || "Reading needed" };
+    if (hasReading && ["dbp", "pain"].includes(key) && safety.tone === "neutral") safety = { ...safety, label: "" };
+    return <VitalReading label={definition.label} unit={definition.unit} showLabel={showLabel}
+      value={hasReading ? formatReading(observation.value, key, evidence) : "—"} safety={safety}
+      caption={dirty && observation.state === "assessed" ? "Draft reading · not saved"
+        : observation.state === "source_recorded" ? "Source recorded reading" : "Recorded reading"} />;
+  };
   const renderFinding = rule => {
     const observation = form.observations[rule.id] || unknown();
     const label = {
@@ -401,6 +416,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     const repeat = (form.reassessed_measurements || []).includes(key);
     return <fieldset key={key} style={questionFrame}>
       <legend style={legendStyle}>{legend}</legend>
+      {!boolean && <div style={{ margin: "6px 0 8px" }}>{readingCard(key, observation, false)}</div>}
       <AnswerChoices question={definition.label} disabled={disabled} current={selected}
         options={[...(boolean ? [["true", "Yes"], ["false", "No"]] : numericOptions), ...otherFindingOptions]}
         onChoose={state => {
@@ -415,7 +431,7 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
           aria-invalid={invalidObservation === key || undefined} disabled={disabled}
           onFocus={() => setEditingMeasurement(true)} onBlur={() => setEditingMeasurement(false)}
           onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }}
-          style={{ ...control, width: 95, color: vitalState(key === "temperature" ? "tempC" : key, observation.value) === "crit" ? T.red : T.ink }}
+          style={{ ...control, width: 125, minHeight: 42, boxSizing: "border-box", fontFamily: T.mono, fontSize: 22, fontWeight: 700, color: T.ink }}
           onChange={e => {
             const value = e.target.value;
             setMeasurementText(values => ({ ...values, [key]: value }));
@@ -431,9 +447,6 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
               ? (f.reassessed_measurements || []).filter(field => field !== key)
               : [...new Set([...(f.reassessed_measurements || []), key])] }), true);
           }}>Repeat reading{repeat && " ✓"}</button>}
-      </div>}
-      {!boolean && ["source_recorded", "recorded"].includes(observation.state) && <div style={{ marginTop: 4, fontSize: 12, color: T.slate }}>
-        Recorded: {displayReading(observation.value)} {unit}
       </div>}
       <PriorFindingStatus observation={observation} />
     </fieldset>;
@@ -456,9 +469,10 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
     {!chart && <>
       <p style={{ fontSize: 12.5 }}>Choose a flowchart to open its checklist.</p>
       {onGeneralObservations && canEdit && <Btn kind="quiet" onClick={onGeneralObservations}>Record general observations</Btn>}
-      <table className="mts-observation-table" style={{ width: "100%", fontSize: 12.5 }}><thead><tr><th align="left">Observation</th><th align="left">Status</th><th align="left">Measurement</th></tr></thead>
-        <tbody>{["heartrate", "sbp", "dbp", "o2sat", "resprate", "temperature", "pain"].map(key => { const d = data.catalog.measurements[key], o = form.observations[key]; return <tr key={key}><td>{d.label}</td><td>{o?.state?.replaceAll("_", " ") || "Not assessed"}</td><td>{o?.value != null ? Number(o.value.toFixed(2)) : "Unavailable"} {d.unit}</td></tr>; })}</tbody>
-      </table>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: 10 }}>
+        {["heartrate", "sbp", "dbp", "o2sat", "resprate", "temperature", "pain"].filter(key => data.catalog.measurements[key])
+          .map(key => <React.Fragment key={key}>{readingCard(key, form.observations[key])}</React.Fragment>)}
+      </div>
     </>}
     {chart && <>
       <div style={{ margin: "8px 0" }}><button type="button" aria-label="Confirm selected flowchart for this presentation"
@@ -499,7 +513,9 @@ export default function MTSChecklist({ c, permissions = [], onSaved, assessment,
       </section>}
       {modelMeasurements.length > 0 && <details open style={{ marginTop: 10 }}>
         <summary style={{ cursor: "pointer", fontWeight: 700 }}>Vitals and pain score</summary>
-        {modelMeasurements.map(renderMeasurement)}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 250px), 1fr))", gap: "10px 14px" }}>
+          {modelMeasurements.map(renderMeasurement)}
+        </div>
       </details>}
       <details style={{ marginTop: 10 }}><summary>Checklist notes{form.notes ? " · recorded" : ""}</summary><textarea aria-label="MTS contextual observations" style={{ ...control, width: "100%", boxSizing: "border-box" }} rows={2} value={form.notes} disabled={!canEdit || busy} maxLength={2000} onChange={e => editForm(f => ({ ...f, notes: e.target.value }))} /></details>
     </>}

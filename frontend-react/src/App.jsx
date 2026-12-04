@@ -77,7 +77,7 @@ export default function App() {
   useEffect(() => { api.authSession().then(setSession).catch((e) => { bootErr.current = e.detail || e.message; setSession({ authenticated: false, all_role_options: [] }); }); }, []);
   useEffect(() => { api.systemMeta().then(setMeta).catch(() => setMeta(null)); }, []);
 
-  const refreshCases = useCallback(() => {
+  const refreshCases = useCallback((savedCase) => {
     const request = ++caseRefreshSeq.current;
     const canView = (session?.permissions || []).includes("can_view_case");
     if (!canView) { setCases([]); return; }
@@ -86,16 +86,21 @@ export default function App() {
     const limit = Math.min(1000, Math.max(200, loadedDepth.current));
     return api.listCases({ limit }).then((r) => {
       if (request !== caseRefreshSeq.current) return;
-      setCases(r.cases || []); setCasesMeta(r.pagination || null); setCasesError(null);
+      const rows = r.cases || [];
+      setCases(savedCase && !rows.some(row => row.case_uid === savedCase.case_uid) ? [savedCase, ...rows] : rows);
+      setCasesMeta(r.pagination || null); setCasesError(null);
     }).catch((e) => {
       if (request !== caseRefreshSeq.current) return;
-      setCases([]); setCasesMeta(null); setCasesError(`Cases unavailable: ${e.detail || e.message}`);
+      setCases(savedCase ? [savedCase] : []); setCasesMeta(null);
+      setCasesError(savedCase
+        ? "Case saved. The rest of the worklist could not be refreshed."
+        : `Cases unavailable: ${e.detail || e.message}`);
     });
   }, [session]);
-  const refreshAfterCaseChange = useCallback(() => {
+  const refreshAfterCaseChange = useCallback((savedCase) => {
     searchSeq.current += 1;
     setCaseChangeRevision(v => v + 1);
-    return refreshCases();
+    return refreshCases(savedCase);
   }, [refreshCases]);
 
   /* Server-side pagination: append the next page (the backend reports
@@ -303,7 +308,7 @@ export default function App() {
     pinCase(created);
     selectTriageCase(created.case_uid);
     setIntakeOpen(false);
-    refreshAfterCaseChange();
+    refreshAfterCaseChange(created);
   };
   const onOpenCase = async (n) => {
     setNotifOpen(false);

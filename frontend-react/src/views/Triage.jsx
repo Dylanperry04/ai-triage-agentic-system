@@ -558,6 +558,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   const [reason, setReason] = useState("");
   const [infoFields, setInfoFields] = useState([]);
   const [visibleCount, setVisibleCount] = useState(30);
+  const queueViewport = useRef(null);
   const busyRef = useRef(false);
   const assessmentRequests = useRef({});
   const observedRevisions = useRef({});
@@ -614,10 +615,13 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
       const n = Date.parse(raw.replace(" ", "T"));
       return Number.isNaN(n) ? Number.POSITIVE_INFINITY : n;
     };
-    // The model estimate can colour a row, but it must not reshuffle the queue.
-    return rows.map((c, i) => ({ c, i }))
-      .sort((a, b) => (arrivedMs(a.c) - arrivedMs(b.c)) || a.i - b.i)
-      .map((row) => row.c);
+    const registeredMs = (c) => Date.parse(c.queue_metadata?.submitted_at_utc || c.queue_metadata?.submitted_at || "");
+    // Staff-entered cases have a separate registration time, including backdated arrivals.
+    return rows.map((c) => {
+      const entered = c.record_origin === "staff_entered";
+      const registered = entered ? registeredMs(c) : NaN;
+      return { c, entered, order: entered ? (Number.isFinite(registered) ? -registered : Infinity) : arrivedMs(c) };
+    }).sort((a, b) => Number(b.entered) - Number(a.entered) || a.order - b.order).map(({ c }) => c);
   }, [cases, canUpdateVitals, searchActive]);
   const visible = queue.slice(0, visibleCount);
   // Queue searches, remote workflow updates and refresh errors can hide a row.
@@ -628,6 +632,12 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
   const canDecideSelected = sel && isObservationRow(sel) && isQueueRow(sel) && !hasActiveEscalation(sel);
 
   useEffect(() => { setVisibleCount(30); }, [searchActive, query]);
+  const firstEnteredUid = queue[0]?.record_origin === "staff_entered" ? queue[0].case_uid : null;
+  useEffect(() => {
+    if (firstEnteredUid && firstEnteredUid === selectedUid && queueViewport.current) {
+      queueViewport.current.scrollTop = 0;
+    }
+  }, [firstEnteredUid, selectedUid]);
 
   useEffect(() => { if (!selectedUid && queue.length) setSelectedUid(queue[0].case_uid); }, [queue, selectedUid, setSelectedUid]);
 
@@ -769,7 +779,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
           {searchBusy && <span style={{ fontFamily: T.mono, fontSize: 12, color: T.slate }}>searching…</span>}
           {onNewCase && <Btn kind="quiet" onClick={onNewCase}>New case</Btn>}
         </div>
-        <div style={{ overflowY: "auto", paddingRight: 4, flex: 1 }}>
+        <div ref={queueViewport} style={{ overflowY: "auto", paddingRight: 4, flex: 1 }}>
           {casesError && <ErrorNote>{casesError}</ErrorNote>}
           {visible.map((c) => <QueueCard key={c.case_uid} c={c} selected={c.case_uid === selectedUid} prio={priorityFromCategory(assessments[c.case_uid]?.final_category)} onClick={() => selectExplicit(c.case_uid)} />)}
           {visibleCount < queue.length && (
@@ -799,7 +809,7 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
       {canRunAssessment && <div id="triage-recommendation" className="triage-advisory" tabIndex={-1} style={{ width: 330, flexShrink: 0, overflowY: "auto", paddingRight: 2 }}>
         {canRunAssessment && <AdvisoryPanel c={sel} assessment={a} loading={selectedAssessLoading} error={selectedAssessError}
           checklistDirty={checklistState.dirty || checklistState.busy} decisionPending={decisionPending} canRunAssessment={canRunAssessment} canAccept={canDecideSelected && canAccept} canOverride={canDecideSelected && canOverride} canEscalate={canDecideSelected && canEscalate} canRequestInfo={canDecideSelected && canRequestInfo && !pendingInformation(detail?.workflow_state ?? sel.workflow_state).length} workflowRunId={workflowRunId}
-          onAccept={() => !a?.mts_assessment?.assessment_complete ? openDecision("assessment_exception") : doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred }), `${acuityLabel(sysPred)} confirmed`, `${patientWithEncounter(sel)} moved to the Review Queue.`, priorityFromCategory(sysPred))}
+          onAccept={() => doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred }), `${acuityLabel(sysPred)} confirmed`, `${patientWithEncounter(sel)} moved to the Review Queue.`, priorityFromCategory(sysPred))}
           onOverride={() => { setOvCat(lessUrgentChartAcuity(a)); openDecision("override"); }}
           onEscalate={() => openDecision("escalate")}
           onRequestInfo={() => { setInfoFields([]); openDecision("info"); }}
@@ -817,15 +827,6 @@ export default function Triage({ cases, casesError, casesLoading = false, refres
           <Btn disabled={checklistState.busy || !checklistState.canSave} onClick={saveThenNavigate}>{checklistState.busy ? "Saving observations…" : "Save and continue"}</Btn>
         </div>
       </Modal>}
-      {modal === "assessment_exception" && sel && (
-        <Modal title={`Confirm ${acuityLabel(sysPred)} with pending MTS input`} onClose={() => setModal(null)}>
-          <p>Record why you are confirming this acuity before the outstanding MTS input is available. The decision and reason will be recorded, and the patient will move to the Review Queue.</p>
-          <PendingDiscriminators summary={a?.mts_checklist_summary} />
-          {!dialogIsCurrent && <ErrorNote>The saved assessment has changed. Close this form and open the current recommendation.</ErrorNote>}
-          <label>Reason for confirming acuity<textarea aria-label="Assessment exception reason" value={reason} maxLength={1000} rows={3} onChange={e => setReason(e.target.value)} style={{ width: "100%", boxSizing: "border-box" }} /></label>
-          <Btn disabled={decisionPending || !canDecideSelected || reason.trim().length < 5 || checklistState.dirty || checklistState.busy || !dialogIsCurrent} onClick={() => doDecision(() => decisions.accept(sel.case_uid, { workflowRunId, systemPrediction: sysPred, exceptionReason: reason.trim() }), `${acuityLabel(sysPred)} confirmed`, `${patientWithEncounter(sel)} moved to the Review Queue. MTS exception recorded.`, priorityFromCategory(sysPred))}>Confirm acuity with reason</Btn>
-        </Modal>
-      )}
       {modal === "override" && sel && (
         <Modal title={`${priorityFromCategory(sysPred) ? "Override advisory" : "Assign acuity"} — ${patientWithEncounter(sel)}`} onClose={() => setModal(null)}>
           <Eyebrow style={{ marginBottom: 8 }}>Set acuity</Eyebrow>

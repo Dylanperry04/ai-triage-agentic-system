@@ -1,6 +1,6 @@
 import React from "react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App.jsx";
 import { api, decisions, setDemoIdentity } from "../api.js";
 import { checklistResponse } from "./mts-fixtures.js";
@@ -201,11 +201,20 @@ it("refreshes the review queue if confirmation finishes after navigation", async
   expect(api.workflowQueue).toHaveBeenCalledTimes(2);
 });
 
-it("opens and assesses the newly saved case rather than a preloaded case", async () => {
-  const entered = { case_uid: "new-case", patient_display_label: "Entered Case", triage: { chiefcomplaint: "Chest pain", heartrate: 84 }, record_origin: "staff_entered" };
+it.each(["older response", "failed refresh"])("keeps a new registration at the top with a %s", async outcome => {
+  const entered = { case_uid: "new-case", patient_display_label: "Entered Case", triage: { chiefcomplaint: "Chest pain", heartrate: 84 }, record_origin: "staff_entered",
+    queue_metadata: { intime: "2026-03-19T14:00:00Z", submitted_at_utc: "2026-03-20T14:10:00Z" } };
+  const prior = { ...caseRows[1], record_origin: "staff_entered",
+    queue_metadata: { intime: "2026-03-20T14:00:00Z", submitted_at_utc: "2026-03-20T14:05:00Z" } };
+  const preloaded = { ...caseRows[0], queue_metadata: { intime: "2024-01-01T10:00:00Z" } };
+  let releaseRefresh, failRefresh;
   api.createCase.mockResolvedValue(entered);
-  api.listCases.mockResolvedValueOnce({ cases: caseRows }).mockResolvedValueOnce({ cases: [entered, ...caseRows] });
-  api.getCase.mockImplementation(async uid => [entered, ...caseRows].find(row => row.case_uid === uid));
+  api.listCases.mockResolvedValueOnce({ cases: [prior, preloaded] })
+    .mockImplementationOnce(() => new Promise((resolve, reject) => {
+      releaseRefresh = resolve;
+      failRefresh = reject;
+    }));
+  api.getCase.mockImplementation(async uid => [entered, prior, preloaded].find(row => row.case_uid === uid));
 
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "Enter workspace" }));
@@ -215,6 +224,15 @@ it("opens and assesses the newly saved case rather than a preloaded case", async
   fireEvent.change(within(form).getByLabelText("Age (years)"), { target: { value: "48" } });
   fireEvent.click(within(form).getByRole("button", { name: "Create case" }));
   await waitFor(() => expect(api.createCase).toHaveBeenCalledWith(expect.objectContaining({ chiefcomplaint: "Chest pain", age: 48 })));
+  const queueButtons = () => screen.getAllByRole("button", { name: /^Open (Entered Case|Case [ab])$/ });
+  expect(await screen.findByRole("button", { name: "Open Entered Case" })).toBe(queueButtons()[0]);
+  await act(async () => {
+    if (outcome === "older response") releaseRefresh({ cases: [preloaded, prior] });
+    else failRefresh(new Error("Worklist unavailable"));
+  });
+  expect(screen.getByRole("button", { name: "Open Entered Case" })).toBe(queueButtons()[0]);
+  if (outcome === "older response") expect(screen.getByRole("button", { name: "Open Case b" })).toBe(queueButtons()[1]);
+  else expect(screen.getByText("Case saved. The rest of the worklist could not be refreshed.")).toBeTruthy();
   expect(await screen.findByText("Staff-entered case")).toBeTruthy();
   await waitFor(() => expect(api.ensureAssessment).toHaveBeenLastCalledWith("new-case"));
 });

@@ -5,6 +5,7 @@ import { Btn, Eyebrow, Modal, Pill, EmptyState, ErrorNote } from "../atoms.jsx";
 import { api, decisions } from "../api.js";
 import { isQueueRow } from "./Triage.jsx";
 import MTSReviewSummary from "../MTSReviewSummary.jsx";
+import VitalReading from "../VitalReading.jsx";
 import SupportingFiles from "../SupportingFiles.jsx";
 import { InformationRequestFields, pendingInformation, RequestedInformation } from "../RequestedInformation.jsx";
 
@@ -241,12 +242,13 @@ export default function ReviewQueue({ cases, casesError, refresh, caseChangeRevi
           </div>
           <div style={{ fontSize: 13.5, lineHeight: 1.6, color: T.ink, textTransform: "capitalize" }}>{open.triage?.chiefcomplaint || "Chief complaint withheld for this role"}.</div>
           <MTSReviewSummary caseUid={open.case_uid} runId={open.workflow_state?.latest_workflow_run_id} />
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(115px, 1fr))", gap: 7, marginTop: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))", gap: 10, marginTop: 12 }}>
             {[
-              ["HR", open.triage?.heartrate, "bpm"], ["RR", open.triage?.resprate, "/min"],
-              ["SpO₂", open.triage?.o2sat, "%"], ["BP", open.triage?.sbp != null ? `${open.triage.sbp}/${open.triage.dbp ?? "—"}` : null, "mmHg"],
-              ["Temp", open.triage?.temperature, open.triage?.temperature_unit || ""], ["Pain", open.triage?.pain, "/10"],
-            ].map(([label, value, unit]) => <div key={label} style={{ background: "#F5F7F7", border: `1px solid ${T.borderSoft}`, borderRadius: 8, padding: "7px 9px" }}><Eyebrow>{label}</Eyebrow><div style={{ fontFamily: T.mono, fontSize: 14, fontWeight: 700, marginTop: 3 }}>{value ?? "—"} <span style={{ fontSize: 10.5, color: T.grey500 }}>{unit}</span></div></div>)}
+              ["Heart rate", open.triage?.heartrate, "bpm"], ["Respiratory rate", open.triage?.resprate, "/min"],
+              ["Oxygen saturation", open.triage?.o2sat, "%"], ["Blood pressure", open.triage?.sbp != null ? `${open.triage.sbp}/${open.triage.dbp ?? "—"}` : null, "mmHg"],
+              ["Temperature", open.triage?.temperature, open.triage?.temperature_unit || ""], ["Pain score", open.triage?.pain, "/10"],
+            ].map(([label, value, unit]) => <VitalReading key={label} label={label} value={value} unit={unit}
+              safety={{ tone: "neutral", label: value == null ? "Not recorded" : "" }} />)}
           </div>
           <div style={{ fontSize: 12.5, color: T.slate, marginTop: 10, fontFamily: T.mono }}>Review state: {String(open.workflow_state?.review_status || open.workflow_state?.case_status || "recorded").replace(/_/g, " ")}</div>
           {open.workflow_state?.escalation_reason && <div style={{ fontSize: 12.5, color: T.ink, background: T.yellow50, border: "1px solid #EEDD9A", borderRadius: 8, padding: "9px 11px", marginTop: 10, lineHeight: 1.5 }}><b>Triage Nurse escalation reason:</b> {open.workflow_state.escalation_reason}</div>}
@@ -279,7 +281,6 @@ export default function ReviewQueue({ cases, casesError, refresh, caseChangeRevi
                   <Btn kind="quiet" onClick={() => setRequestFields(null)}>Cancel request</Btn>
                 </> : <Btn kind="quiet" onClick={() => setRequestFields([])}><Undo2 size={14} style={{ verticalAlign: -2, marginRight: 6 }} />Request more info</Btn>)}
                 {canClose && !activeEscalation(open) && <Btn onClick={() => act(() => decisions.discharge(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, comment: note.trim() || undefined }), "Patient discharged", `${patientWithEncounter(open)} removed from live queues; the full record stays in the audit trail.`)}><BadgeCheck size={15} style={{ verticalAlign: -3, marginRight: 6 }} />Discharge patient</Btn>}
-                {canClose && !activeEscalation(open) && <Btn kind="quiet" onClick={() => act(() => decisions.closeAdmitted(open.case_uid, { workflowRunId: open.workflow_state.latest_workflow_run_id, comment: note.trim() || "Case closed — admitted to ward." }), "Case closed — admitted", `${patientWithEncounter(open)} removed from live queues; recorded as admitted, not discharged.`)}>Close case (admitted)</Btn>}
               </div>
             </div>
           )}

@@ -1811,9 +1811,6 @@ def submit_review(case_uid: str, body: ReviewBody,
                 raise HTTPException(409, "The saved assessment is out of date. Reassess the case before confirming.")
             mts_trace = linked.get("mts_assessment") or {}
             completion_status = mts_trace.get("status", "awaiting_nurse_checklist")
-            complete = mts_trace.get("assessment_complete", completion_status == "research_category_requires_clinician_review")
-            if not complete and len((body.assessment_exception_reason or "").strip()) < 5:
-                raise HTTPException(422, "MTS assessment is pending input. Resolve the outstanding findings or record an assessment exception reason (at least 5 characters). Urgent escalation remains available.")
             system_acuity = _acuity_from_text(linked.get("final_acuity"))
             trusted_system_prediction = linked.get("final_category") or (
                 f"Acuity {system_acuity}" if system_acuity is not None else None

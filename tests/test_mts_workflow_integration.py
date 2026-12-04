@@ -597,20 +597,25 @@ def test_pinned_explanation_rejects_conflicting_stages(client, monkeypatch):
     assert "inconsistent" in response.json()["detail"]
 
 
-def test_incomplete_acceptance_requires_explicit_exception_and_rejects_stale_run(client):
+@pytest.mark.parametrize("with_partial_checklist", [False, True])
+def test_pending_acceptance_needs_no_reason_and_preserves_exact_evidence(client, with_partial_checklist):
     case = uid()
+    if with_partial_checklist:
+        saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=checklist(client, case))
+        assert saved.status_code == 200, saved.text
     result = client.post(f'/cases/{case}/assessments', headers=headers()).json()
+    trace = result["mts_assessment"]
+    assert not trace.get("assessment_complete", False)
     review = {'workflow_run_id': result['workflow_run_id'], 'review_status': 'ACCEPTED_AS_PRESENTED'}
-    denied = client.post(f'/cases/{case}/reviews', headers=headers(), json=review)
-    assert denied.status_code == 422, denied.text
-    review['assessment_exception_reason'] = 'Test exception: unavailable observations acknowledged'
     # The category entered by a caller must not override the decision linked
     # to the saved workflow run or appear as a second category in audit.
     review["clinician_decision"] = "Client supplied category"
+    review["final_clinician_acuity"] = 5 if result["final_acuity"] != 5 else 1
     accepted = client.post(f'/cases/{case}/reviews', headers=headers(), json=review)
     assert accepted.status_code == 200, accepted.text
     state = client.get(f'/cases/{case}', headers=headers()).json()['workflow_state']
-    assert state['assessment_exception_reason'] == review['assessment_exception_reason']
+    assert state["assessment_exception_reason"] is None
+    assert state["assessment_completion_status"] == trace["status"]
     assert state["assigned_acuity"] == result["final_acuity"]
     assert state["case_status"] == "accepted"
     triage_queue = client.get("/workflow/queue?status=new_unreviewed", headers=headers()).json()["rows"]
@@ -621,8 +626,63 @@ def test_incomplete_acceptance_requires_explicit_exception_and_rejects_stale_run
     record = read_human_reviews(settings.processed_dir / "human_reviews.jsonl", strict=True)[0]
     assert record.clinician_decision == result["final_category"]
     assert record.final_clinician_acuity == result["final_acuity"]
+    assert record.assessment_completion_status == trace["status"]
+    assert record.assessment_exception_reason is None
+    from app.storage.workflow_run_repository import read_workflow_run
+    run = read_workflow_run(settings.processed_dir / "workflow_runs.jsonl", result["workflow_run_id"], case, strict=True)
+    assert run["mts_assessment"] == trace
+    assert not run["mts_assessment"].get("assessment_complete", False)
     assert client.post(f'/cases/{case}/mts-checklist', headers=headers(), json=checklist(client, case)).status_code == 200
     assert client.post(f'/cases/{case}/reviews', headers=headers(), json=review).status_code == 409
+
+
+def test_pending_acceptance_retains_optional_historic_reason(client):
+    from app.storage.human_review_repository import read_human_reviews
+
+    case = uid()
+    result = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    reason = "Optional note from an existing client"
+    accepted = client.post(f"/cases/{case}/reviews", headers=headers(), json={
+        "workflow_run_id": result["workflow_run_id"],
+        "review_status": "ACCEPTED_AS_PRESENTED",
+        "assessment_exception_reason": reason,
+    })
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["workflow_state"]["assessment_exception_reason"] == reason
+    record = read_human_reviews(settings.processed_dir / "human_reviews.jsonl", strict=True)[0]
+    assert record.assessment_exception_reason == reason
+
+
+@pytest.mark.parametrize("unusable_acuity", [None, True, 0, 6, 2.5])
+def test_confirmation_rejects_a_saved_result_without_usable_acuity(client, monkeypatch, unusable_acuity):
+    from app.api import case_routes
+
+    case = uid()
+    result = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    monkeypatch.setattr(case_routes, "_saved_current_assessment", lambda *_args: {
+        **result, "final_acuity": unusable_acuity,
+    })
+    response = client.post(f"/cases/{case}/reviews", headers=headers(), json={
+        "workflow_run_id": result["workflow_run_id"],
+        "review_status": "ACCEPTED_AS_PRESENTED",
+    })
+    assert response.status_code == 409
+    assert "no usable system acuity" in response.json()["detail"]
+    assert not (settings.processed_dir / "human_reviews.jsonl").exists()
+
+
+def test_confirmation_requires_reassessment_after_a_saved_checklist_edit(client):
+    case = uid()
+    result = client.post(f"/cases/{case}/assessments", headers=headers()).json()
+    saved = client.post(f"/cases/{case}/mts-checklist", headers=headers(), json=checklist(client, case))
+    assert saved.status_code == 200, saved.text
+    response = client.post(f"/cases/{case}/reviews", headers=headers(), json={
+        "workflow_run_id": result["workflow_run_id"],
+        "review_status": "ACCEPTED_AS_PRESENTED",
+    })
+    assert response.status_code == 409
+    assert "workflow_run_id is stale" in response.json()["detail"]
+    assert not (settings.processed_dir / "human_reviews.jsonl").exists()
 
 
 def test_confirmation_rejects_a_run_from_an_old_policy(client, monkeypatch):

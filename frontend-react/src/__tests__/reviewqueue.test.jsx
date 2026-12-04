@@ -69,11 +69,11 @@ describe("ReviewQueue disposition gating mirrors backend _CASE_CLOSE_ROLES", () 
     expect(screen.queryByText("Close case (admitted)")).toBeNull();
   });
 
-  it("ED doctor: Discharge and Close render", async () => {
+  it("ED consultant: Discharge remains available and the admitted action is hidden", async () => {
     renderQueue("ed_doctor");
     fireEvent.click(await screen.findByText("Patient 900001 · Stay 1"));
     expect(await screen.findByText("Discharge patient")).toBeTruthy();
-    expect(screen.getByText("Close case (admitted)")).toBeTruthy();
+    expect(screen.queryByText("Close case (admitted)")).toBeNull();
   });
 
   it("requests named results against the consultant's exact saved assessment", async () => {
